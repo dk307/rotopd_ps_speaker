@@ -194,7 +194,7 @@ sequenceDiagram
 ```
 rotopd_ps/
 ├── CMakeLists.txt                         # Strips WiFi/BT (MINIMAL_BUILD ON)
-├── sdkconfig                              # Hardened (CONFIG_BT_ENABLED=n, CONFIG_ESP_WIFI_ENABLED=n)
+├── sdkconfig.defaults                     # Committed minimal Kconfig overrides (run `idf.py save-defconfig`)
 └── main/
     ├── CMakeLists.txt                     # Sources main.cpp, classes & ap33772s driver
     ├── rotopd_config.h                    # Pinouts, 150W limits, priorities, core IDs

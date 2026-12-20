@@ -21,3 +21,14 @@ The firmware enforces a multi-layer defense-in-depth architecture to ensure the 
 5. **Event-Driven Dual-Core Safety Architecture**:
    - **Core 0 (`rotopd_safety`, Priority 10)**: Wakes in `<10 µs` on `PD_INT` rising edge (`GPIO12`), clears `CMD_STATUS`, isolates `VOUT` immediately on OCP/OVP/OTP/UVP, forwards `NEWPDO` reactively to Core 1 (so Wave 2 EPR `24.0 V` capabilities and multi-port reallocations upgrade/adapt seamlessly without isolating `VOUT` unless capabilities drop `< 9.0 V`), and sends `350 ms` AVS / `3'000 ms` PPS keep-alive refreshes.
    - **Core 1 (`rotopd_app`, Priority 5)**: Runs negotiation, reactive `NEWPDO` handling, and `1'000 ms` telemetry sampling with `esp_task_wdt` supervision and `[8'300 mV, 25'500 mV]` runtime bounds checking.
+
+---
+
+## Configuration Management (`sdkconfig.defaults`)
+
+Do **not** commit `sdkconfig` or `sdkconfig.old` (both are gitignored). Instead, commit [`sdkconfig.defaults`](file:///root/dev/rotopd_ps/sdkconfig.defaults) with non-default overrides only. After changing Kconfig settings, run:
+
+```bash
+source /root/.espressif/tools/activate_idf_v6.1.sh
+idf.py save-defconfig
+```

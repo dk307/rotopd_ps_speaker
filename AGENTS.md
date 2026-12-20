@@ -159,6 +159,15 @@ source /root/.espressif/tools/activate_idf_v6.1.sh
   idf.py size
   ```
 
+### Configuration Management (`sdkconfig.defaults`)
+- **Never commit `sdkconfig` or `sdkconfig.old`** (both are gitignored).
+- **Always commit [`sdkconfig.defaults`](file:///root/dev/rotopd_ps/sdkconfig.defaults)** containing only non-default overrides.
+- After any `idf.py menuconfig` / Kconfig change, regenerate and commit it:
+  ```bash
+  idf.py save-defconfig
+  ```
+- Fresh clones automatically seed `sdkconfig` from `sdkconfig.defaults`. To re-apply updated defaults locally, delete `sdkconfig` or run `idf.py reconfigure`.
+
 ---
 
 ## 6. Extending the Codebase (Future Work)
