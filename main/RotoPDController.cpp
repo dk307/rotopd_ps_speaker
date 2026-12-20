@@ -828,7 +828,14 @@ void RotoPDController::appTaskLoop()
                     continue;
                 }
 
-                if (_negotiator.shouldRenegotiate(*best)) {
+                // Also re-negotiate if silicon VREQ drifted (e.g. reset to 5 V on Soft Reset with identical PDO table)
+                const auto live_vreq = _pd.tryReadVREQ();
+                const bool vreq_mismatch =
+                    !live_vreq.has_value() ||
+                    (*live_vreq + PowerNegotiator::kVreqToleranceMv < best->target_voltage_mv) ||
+                    (*live_vreq > best->target_voltage_mv + PowerNegotiator::kVreqToleranceMv);
+
+                if (_negotiator.shouldRenegotiate(*best) || vreq_mismatch) {
                     ESP_LOGI(TAG, "NEWPDO triggered seamless contract update -> %.1fV @ %lu mA (PDO #%d)",
                              static_cast<float>(best->target_voltage_mv) / 1000.0f,
                              static_cast<unsigned long>(best->target_current_ma),
