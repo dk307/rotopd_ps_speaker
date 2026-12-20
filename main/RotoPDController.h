@@ -130,16 +130,20 @@ private:
     EventGroupHandle_t _exit_event_group = nullptr;
 
     std::atomic<bool> _running{false};
+    std::atomic<bool> _shutdown_requested{false};
     std::atomic<bool> _fault_active{false};
+    std::atomic<bool> _isolation_pending{false};
     std::atomic<bool> _negotiation_ready{false};
     std::atomic<bool> _negotiation_in_progress{false};
     std::atomic<bool> _new_pdo_received{false};
     std::atomic<bool> _avs_active{false};
     std::atomic<bool> _output_enabled{false};
 
-    std::atomic<uint32_t> _vbus_mv{0};
-    std::atomic<uint32_t> _current_ma{0};
-    std::atomic<int> _temperature_c{0};
+    mutable std::mutex _output_state_mutex;
+    mutable std::mutex _telemetry_mutex;
+    uint32_t _vbus_mv = 0;
+    uint32_t _current_ma = 0;
+    int _temperature_c = 0;
 
     mutable std::mutex _cb_mutex;
     TelemetryCallback _telemetry_cb = nullptr;
@@ -153,6 +157,8 @@ private:
     void handleGpioInterrupt();
 
     [[nodiscard]] bool serviceStatusRegister();
+    [[nodiscard]] bool isolateOutput();
+    void latchFaultAndIsolate();
     void notifySafetyScheduleChanged() noexcept;
     esp_err_t initGpioInterrupt();
 };

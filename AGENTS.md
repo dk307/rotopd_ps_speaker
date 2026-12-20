@@ -93,12 +93,12 @@ The codebase strictly enforces the Single Responsibility Principle across dedica
 
 | Class | Location | Primary Responsibility |
 | :--- | :--- | :--- |
-| `EspRadio` | [`main/EspRadio.h`](file:///root/dev/rotopd_ps/main/EspRadio.h) | Platform hardware radio isolation. Forces power-down of Wi-Fi/BT modems, gates baseband/MAC clocks, and holds modem in reset. |
-| `TwoWire` | [`main/ap33772s/Wire.h`](file:///root/dev/rotopd_ps/main/ap33772s/Wire.h) | ESP-IDF `driver/i2c_master.h` driver bridge with recursive FreeRTOS mutex. Shared across all bus devices. |
-| `AP33772S` | [`main/ap33772s/AP33772S.h`](file:///root/dev/rotopd_ps/main/ap33772s/AP33772S.h) | Low-level driver for AP33772S. Manages I2C registers, ADC voltage/current readings, and raw PDO parsing. |
-| `PowerNegotiator` | [`main/PowerNegotiator.h`](file:///root/dev/rotopd_ps/main/PowerNegotiator.h) | USB-PD 3.1 negotiation engine. Evaluates EPR AVS, Fixed, and PPS PDOs. Target: 24V; Min: 9V; Fallback search. |
-| `RotoPDController`| [`main/RotoPDController.h`](file:///root/dev/rotopd_ps/main/RotoPDController.h) | Dual-core FreeRTOS task coordinator (Core 0 safety ISR, Core 1 telemetry), fault latching, atomic state snapshot. |
-| `app_main` | [`main/main.cpp`](file:///root/dev/rotopd_ps/main/main.cpp) | Lean application composition root. Powers down radios, initializes shared `Wire`, and launches controller. |
+| `EspRadio` | [`main/EspRadio.h`](main/EspRadio.h) | Platform hardware radio isolation. Forces power-down of Wi-Fi/BT modems, gates baseband/MAC clocks, and holds modem in reset. |
+| `TwoWire` | [`main/ap33772s/Wire.h`](main/ap33772s/Wire.h) | ESP-IDF `driver/i2c_master.h` driver bridge with recursive FreeRTOS mutex. Shared across all bus devices. |
+| `AP33772S` | [`main/ap33772s/AP33772S.h`](main/ap33772s/AP33772S.h) | Low-level driver for AP33772S. Manages I2C registers, ADC voltage/current readings, and raw PDO parsing. |
+| `PowerNegotiator` | [`main/PowerNegotiator.h`](main/PowerNegotiator.h) | USB-PD 3.1 negotiation engine. Evaluates EPR AVS, Fixed, and PPS PDOs. Target: 24V; Min: 9V; Fallback search. |
+| `RotoPDController`| [`main/RotoPDController.h`](main/RotoPDController.h) | Dual-core FreeRTOS task coordinator (Core 0 safety ISR, Core 1 telemetry), fault latching, atomic state snapshot. |
+| `app_main` | [`main/main.cpp`](main/main.cpp) | Lean application composition root. Powers down radios, initializes shared `Wire`, and launches controller. |
 
 ### Core Pinning & Task Model
 - **Core 0 (`rotopd_safety`, Priority 10)**: Real-time safety engine. Triggered by `PD_INT_3V` (`GPIO12`) ISR via `xTaskNotifyFromISR(SafetyEvent::IrqFired)`. Wakes in $<10\,\mu\text{s}$ to read `STATUS` register. Performs `350 ms` AVS and `3'000 ms` PPS keep-alive refreshes.
@@ -161,19 +161,19 @@ source /root/.espressif/tools/activate_idf_v6.1.sh
 
 ### Configuration Management (`sdkconfig.defaults`)
 - **Never commit `sdkconfig` or `sdkconfig.old`** (both are gitignored).
-- **Always commit [`sdkconfig.defaults`](file:///root/dev/rotopd_ps/sdkconfig.defaults)** containing only non-default overrides.
+- **Always commit [`sdkconfig.defaults`](sdkconfig.defaults)** containing only non-default overrides.
 - After any `idf.py menuconfig` / Kconfig change, regenerate and commit it:
   ```bash
   idf.py save-defconfig
   ```
-- Fresh clones automatically seed `sdkconfig` from `sdkconfig.defaults`. To re-apply updated defaults locally, delete `sdkconfig` or run `idf.py reconfigure`.
+- Fresh clones automatically seed `sdkconfig` from `sdkconfig.defaults`. To re-apply updated defaults locally, back up any local overrides, delete `sdkconfig`, and run `idf.py reconfigure` (`reconfigure` alone only applies defaults to symbols not already present in `sdkconfig`).
 
 ---
 
 ## 6. Extending the Codebase (Future Work)
 
 ### Adding an I2C Screen (e.g. SSD1306/SH1106 OLED)
-- The I2C bus initialization is intentionally decoupled from `RotoPDController` and executed in [`main.cpp`](file:///root/dev/rotopd_ps/main/main.cpp#L20-L27).
+- The I2C bus initialization is intentionally decoupled from `RotoPDController` and executed in [`main.cpp`](main/main.cpp#L17-L24).
 - Both RotoPD (`0x52`) and a display (`0x3C`) share `TwoWire Wire`.
 - `Wire` provides thread-safe access via `Wire.lockBus()` and `Wire.unlockBus()` through an internal FreeRTOS recursive mutex.
 - To display real-time metrics, register a listener with `controller.setTelemetryCallback([&](const RotoPDTelemetry &t) { ... });` or spawn a display task on Core 1 reading `controller.getTelemetry()`.

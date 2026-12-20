@@ -99,7 +99,8 @@ public:
         std::atomic<bool> &negotiation_ready,
         const std::atomic<bool> &fault_active,
         bool vout_isolated,
-        bool use_interrupts = true);
+        bool use_interrupts = true,
+        const std::atomic<bool> *shutdown_requested = nullptr);
 
     /**
      * @brief Calculate safe operating current honoring both max current and max power.
@@ -125,7 +126,8 @@ private:
         uint32_t target_current_ma,
         bool vout_isolated,
         const std::atomic<bool> &fault_active,
-        uint32_t timeout_ms);
+        uint32_t timeout_ms,
+        const std::atomic<bool> *shutdown_requested = nullptr);
 
     [[nodiscard]] bool attemptCandidate(
         const NegotiationCandidate &cand,
@@ -133,5 +135,6 @@ private:
         bool vout_isolated,
         std::atomic<bool> &avs_active,
         std::atomic<bool> &negotiation_ready,
-        const std::atomic<bool> &fault_active);
+        const std::atomic<bool> &fault_active,
+        const std::atomic<bool> *shutdown_requested = nullptr);
 };

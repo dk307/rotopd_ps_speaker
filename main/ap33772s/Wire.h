@@ -89,7 +89,7 @@ public:
 
     // Atomic write & Repeated-START write-then-read using ESP-IDF i2c_master
     [[nodiscard]] bool writeBytes(uint8_t address, std::span<const uint8_t> tx_data);
-    [[nodiscard]] bool writeRead(uint8_t address, std::span<const uint8_t> tx_data, std::span<uint8_t> rx_data);
+    [[nodiscard]] bool writeRead(uint8_t address, std::span<const uint8_t> tx_data, std::span<uint8_t> rx_data, bool allow_retry = true);
 
     // Direct thread-safe access to I2C bus lock for multi-command atomic sequences
     void lockBus();
@@ -105,9 +105,12 @@ private:
     [[nodiscard]] esp_err_t recoverBusLocked(); // Caller must hold _mutex
 
     template <typename Op>
-    [[nodiscard]] esp_err_t transmitWithRecovery(Op &&op) {
+    [[nodiscard]] esp_err_t transmitWithRecovery(Op &&op, const bool allow_retry = true) {
         esp_err_t err = op();
-        if ((err == ESP_ERR_TIMEOUT || err == ESP_ERR_INVALID_STATE) && recoverBusLocked() == ESP_OK) {
+        // ESP-IDF v6.1 s_i2c_transaction_start() returns ESP_ERR_INVALID_RESPONSE on transfer timeout
+        const bool recoverable =
+            (err == ESP_ERR_TIMEOUT || err == ESP_ERR_INVALID_STATE || err == ESP_ERR_INVALID_RESPONSE);
+        if (recoverable && recoverBusLocked() == ESP_OK && allow_retry) {
             err = op();
         }
         return err;

@@ -26,7 +26,7 @@ The firmware enforces a multi-layer defense-in-depth architecture to ensure the 
 
 ## Configuration Management (`sdkconfig.defaults`)
 
-Do **not** commit `sdkconfig` or `sdkconfig.old` (both are gitignored). Instead, commit [`sdkconfig.defaults`](file:///root/dev/rotopd_ps/sdkconfig.defaults) with non-default overrides only. After changing Kconfig settings, run:
+Do **not** commit `sdkconfig` or `sdkconfig.old` (both are gitignored). Instead, commit [`sdkconfig.defaults`](sdkconfig.defaults) with non-default overrides only. After changing Kconfig settings, run:
 
 ```bash
 source /root/.espressif/tools/activate_idf_v6.1.sh

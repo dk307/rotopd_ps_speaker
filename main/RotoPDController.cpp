@@ -227,7 +227,10 @@ esp_err_t RotoPDController::begin()
     // Clear any pre-boot latched STATUS flags before starting tasks & ISR
     std::array<uint8_t, 1> init_status{ 0 };
     const std::array<uint8_t, 1> status_cmd{ CMD_STATUS };
-    (void)_wire.writeRead(AP33772S_ADDRESS, status_cmd, init_status);
+    if (!_wire.writeRead(AP33772S_ADDRESS, status_cmd, init_status, /*allow_retry=*/false)) {
+        ESP_LOGE(TAG, "Failed to clear latched STATUS before task startup!");
+        return ESP_FAIL;
+    }
 
     const uint32_t detect_ms = static_cast<uint32_t>(pdTICKS_TO_MS(xTaskGetTickCount() - start_tick));
     ESP_LOGI(TAG, "==================================================");
@@ -242,6 +245,8 @@ esp_err_t RotoPDController::begin()
     ESP_LOGI(TAG, "==================================================");
 
     xEventGroupClearBits(_exit_event_group, kSafetyExitedBit | kAppExitedBit);
+    _shutdown_requested.store(false);
+    _isolation_pending.store(false);
     _running.store(true);
 
     // 1. Launch Core 0 Safety Task BEFORE enabling GPIO ISR so handles are valid
@@ -301,6 +306,7 @@ esp_err_t RotoPDController::begin()
 void RotoPDController::stop()
 {
     if (!_running.exchange(false)) return;
+    _shutdown_requested.store(true);
 
     gpio_isr_handler_remove(_config.int_gpio);
 
@@ -311,21 +317,53 @@ void RotoPDController::stop()
         xTaskNotify(h, std::to_underlying(RotoEvent::Shutdown), eSetBits);
     }
 
-    // Zero-delay EventGroup synchronization for race-free teardown
+    // Confirm BOTH worker exit bits before clearing handles or finishing teardown
     constexpr uint32_t kShutdownWaitTimeoutMs = 500;
-    (void)xEventGroupWaitBits(
-        _exit_event_group,
-        kSafetyExitedBit | kAppExitedBit,
-        pdFALSE,
-        pdTRUE,
-        pdMS_TO_TICKS(kShutdownWaitTimeoutMs)
-    );
+    constexpr EventBits_t kBothExitedBits = kSafetyExitedBit | kAppExitedBit;
+    while ((xEventGroupWaitBits(
+                _exit_event_group,
+                kBothExitedBits,
+                pdFALSE,
+                pdTRUE,
+                pdMS_TO_TICKS(kShutdownWaitTimeoutMs)) & kBothExitedBits) != kBothExitedBits) {
+        ESP_LOGW(TAG, "Waiting for worker tasks to finish before completing teardown...");
+    }
 
     _safety_task_handle.store(nullptr, std::memory_order_release);
     _app_task_handle.store(nullptr, std::memory_order_release);
 
-    setOutput(false);
+    (void)setOutput(false);
     ESP_LOGI(TAG, "RotoPD Controller stopped safely.");
+}
+
+bool RotoPDController::isolateOutput()
+{
+    std::lock_guard<std::mutex> lock(_output_state_mutex);
+    if (_pd.setOutput(0)) {
+        _output_enabled.store(false);
+        _isolation_pending.store(false);
+        return true;
+    }
+    _isolation_pending.store(true);
+    return false;
+}
+
+void RotoPDController::latchFaultAndIsolate()
+{
+    {
+        std::lock_guard<std::mutex> lock(_output_state_mutex);
+        _fault_active.store(true);
+        if (_pd.setOutput(0)) {
+            _output_enabled.store(false);
+            _isolation_pending.store(false);
+        } else {
+            _isolation_pending.store(true);
+            ESP_LOGE(TAG, "CRITICAL: Failed to isolate VOUT over I2C during fault! Keeping isolation pending for retry.");
+        }
+    }
+    if (TaskHandle_t h = _app_task_handle.load(std::memory_order_acquire); h != nullptr) {
+        xTaskNotify(h, std::to_underlying(RotoEvent::Fault), eSetBits);
+    }
 }
 
 bool RotoPDController::setOutput(const bool enable)
@@ -390,22 +428,40 @@ bool RotoPDController::setOutput(const bool enable)
                      static_cast<unsigned long>(v_after),
                      static_cast<unsigned long>(ROTOPD_VBUS_UVP_CUTOFF_MV),
                      static_cast<unsigned long>(ROTOPD_VBUS_OVP_CUTOFF_MV));
-            (void)_pd.setOutput(0);
-            _output_enabled.store(false);
+            (void)isolateOutput();
             return false;
         }
 
-        _output_enabled.store(true);
+        // Serialize enable completion with fault isolation so a fault always wins
+        bool enabled = false;
+        {
+            std::lock_guard<std::mutex> lock(_output_state_mutex);
+            if (_fault_active.load() || _isolation_pending.load()) {
+                if (_pd.setOutput(0)) {
+                    _output_enabled.store(false);
+                    _isolation_pending.store(false);
+                } else {
+                    _isolation_pending.store(true);
+                }
+            } else {
+                _output_enabled.store(true);
+                enabled = true;
+            }
+        }
+        if (!enabled) {
+            ESP_LOGE(TAG, "Aborting VOUT enable: fault latched during post-enable verification!");
+            return false;
+        }
+
         notifySafetyScheduleChanged();
         ESP_LOGI(TAG, ">>> VOUT IS NOW ENERGIZED (%lu mV)! <<<", static_cast<unsigned long>(v_after));
         return true;
     } else {
-        const bool ok = _pd.setOutput(0);
-        _output_enabled.store(false);
+        const bool ok = isolateOutput();
         if (ok) {
             ESP_LOGI(TAG, "VOUT power switch turned OFF (isolated).");
         } else {
-            ESP_LOGE(TAG, "Failed to command VOUT OFF over I2C (bus unavailable)!");
+            ESP_LOGE(TAG, "Failed to command VOUT OFF over I2C (bus unavailable); isolation remains pending!");
         }
         return ok;
     }
@@ -414,9 +470,12 @@ bool RotoPDController::setOutput(const bool enable)
 RotoPDTelemetry RotoPDController::getTelemetry() const noexcept
 {
     RotoPDTelemetry t;
-    t.voltage_mv = _vbus_mv.load();
-    t.current_ma = _current_ma.load();
-    t.temperature_c = _temperature_c.load();
+    {
+        std::lock_guard<std::mutex> lock(_telemetry_mutex);
+        t.voltage_mv = _vbus_mv;
+        t.current_ma = _current_ma;
+        t.temperature_c = _temperature_c;
+    }
     t.power_w = (static_cast<float>(t.voltage_mv) * static_cast<float>(t.current_ma)) / 1'000'000.0f;
     t.output_enabled = _output_enabled.load();
     t.fault_active = _fault_active.load();
@@ -486,7 +545,8 @@ bool RotoPDController::serviceStatusRegister()
 {
     std::array<uint8_t, 1> status_buf{ 0 };
     const std::array<uint8_t, 1> status_cmd{ CMD_STATUS };
-    if (!_wire.writeRead(AP33772S_ADDRESS, status_cmd, status_buf)) {
+    // Clear-on-read register: do not blindly retry on timeout
+    if (!_wire.writeRead(AP33772S_ADDRESS, status_cmd, status_buf, /*allow_retry=*/false)) {
         return false;
     }
     const uint8_t status = status_buf[0];
@@ -498,21 +558,11 @@ bool RotoPDController::serviceStatusRegister()
     const bool hard_fault = (status & (OCP_MSK | OVP_MSK | OTP_MSK)) != 0;
     const bool uvp_fault  = ((status & UVP_MSK) != 0) && _output_enabled.load();
     if (hard_fault || uvp_fault) {
-        _fault_active.store(true);
-        if (_pd.setOutput(0)) {
-            _output_enabled.store(false);
-        } else {
-            ESP_LOGE(TAG, "CRITICAL: Failed to isolate VOUT over I2C during hardware fault!");
-        }
-
         if (status & OCP_MSK) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Current Protection (OCP) tripped! VOUT turned OFF.");
         if (status & OVP_MSK) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Voltage Protection (OVP) tripped! VOUT turned OFF.");
         if (status & OTP_MSK) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Temperature Protection (OTP) tripped! VOUT turned OFF.");
         if (uvp_fault)        ESP_LOGE(TAG, "HARDWARE FAULT: Under-Voltage Protection (UVP) tripped while VOUT ON! VOUT turned OFF.");
-
-        if (TaskHandle_t h = _app_task_handle.load(std::memory_order_acquire); h != nullptr) {
-            xTaskNotify(h, std::to_underlying(RotoEvent::Fault), eSetBits);
-        }
+        latchFaultAndIsolate();
     } else if (status & UVP_MSK) {
         ESP_LOGW(TAG, "WARNING: Under-Voltage Protection (UVP) observed while VOUT is OFF.");
     }
@@ -617,19 +667,15 @@ void RotoPDController::safetyTaskLoop()
                     consecutive_keepalive_fails = 0;
                 } else {
                     ++consecutive_keepalive_fails;
+                    // For AVS (350 ms cadence inside 250-500 ms tSinkEPRKeepAlive), a single miss exceeds spec
+                    const uint32_t max_fails = avs_after ? 1u : kMaxConsecutiveKeepaliveFails;
                     ESP_LOGE(TAG, "Keep-alive refresh failed (%lu/%lu)!",
                              static_cast<unsigned long>(consecutive_keepalive_fails),
-                             static_cast<unsigned long>(kMaxConsecutiveKeepaliveFails));
-                    if (consecutive_keepalive_fails >= kMaxConsecutiveKeepaliveFails) {
+                             static_cast<unsigned long>(max_fails));
+                    if (consecutive_keepalive_fails >= max_fails) {
                         _pd.clearActiveApdo();
                         _avs_active.store(false);
-                        _fault_active.store(true);
-                        if (_pd.setOutput(0)) {
-                            _output_enabled.store(false);
-                        }
-                        if (TaskHandle_t h = _app_task_handle.load(std::memory_order_acquire); h != nullptr) {
-                            xTaskNotify(h, std::to_underlying(RotoEvent::Fault), eSetBits);
-                        }
+                        latchFaultAndIsolate();
                     }
                 }
             }
@@ -659,7 +705,13 @@ void RotoPDController::appTaskLoop()
     bool negotiated = false;
     if (_pd.getNumPDO() > 0 && !_fault_active.load()) {
         _negotiation_in_progress.store(true);
-        negotiated = _negotiator.negotiate(_avs_active, _negotiation_ready, _fault_active, !_output_enabled.load());
+        negotiated = _negotiator.negotiate(
+            _avs_active,
+            _negotiation_ready,
+            _fault_active,
+            !_output_enabled.load(),
+            true,
+            &_shutdown_requested);
         _negotiation_in_progress.store(false);
         notifySafetyScheduleChanged();
     }
@@ -695,7 +747,15 @@ void RotoPDController::appTaskLoop()
         }
 
         if (hasFlag(events, RotoEvent::Fault) || _fault_active.load()) {
-            ESP_LOGE(TAG, "[FAULT STATE] System in safe shutdown. Output is isolated.");
+            if (_isolation_pending.load()) {
+                if (isolateOutput()) {
+                    ESP_LOGI(TAG, "[FAULT STATE] Deferred VOUT isolation succeeded.");
+                } else {
+                    ESP_LOGE(TAG, "[FAULT STATE] VOUT isolation still pending (I2C OFF command failed); will retry.");
+                }
+            } else {
+                ESP_LOGE(TAG, "[FAULT STATE] System in safe shutdown. Output is isolated.");
+            }
             continue;
         }
 
@@ -724,7 +784,9 @@ void RotoPDController::appTaskLoop()
                         _avs_active,
                         _negotiation_ready,
                         _fault_active,
-                        !_output_enabled.load()
+                        !_output_enabled.load(),
+                        true,
+                        &_shutdown_requested
                     );
                     _negotiation_in_progress.store(false);
                     notifySafetyScheduleChanged();
@@ -766,8 +828,15 @@ void RotoPDController::appTaskLoop()
         const uint32_t v_mv = *v_opt;
         const auto i_opt    = _pd.tryReadCurrent();
         const auto t_opt    = _pd.tryReadTemp();
-        const uint32_t i_ma = i_opt.value_or(_current_ma.load());
-        const int temp_c    = t_opt.value_or(_temperature_c.load());
+        uint32_t prev_i_ma  = 0;
+        int prev_temp_c     = 0;
+        {
+            std::lock_guard<std::mutex> lock(_telemetry_mutex);
+            prev_i_ma   = _current_ma;
+            prev_temp_c = _temperature_c;
+        }
+        const uint32_t i_ma = i_opt.value_or(prev_i_ma);
+        const int temp_c    = t_opt.value_or(prev_temp_c);
         const float power_w = (static_cast<float>(v_mv) * static_cast<float>(i_ma)) / 1'000'000.0f;
 
         if (_output_enabled.load()) {
@@ -782,9 +851,12 @@ void RotoPDController::appTaskLoop()
             }
         }
 
-        _vbus_mv.store(v_mv);
-        _current_ma.store(i_ma);
-        _temperature_c.store(temp_c);
+        {
+            std::lock_guard<std::mutex> lock(_telemetry_mutex);
+            _vbus_mv = v_mv;
+            _current_ma = i_ma;
+            _temperature_c = temp_c;
+        }
 
         ESP_LOGI(TAG, "Telemetry: VBUS = %5.2f V | Load = %5.2f A | Power = %6.2f W | Temp = %2d C | Switch = %s",
                  static_cast<float>(v_mv) / 1000.0f,

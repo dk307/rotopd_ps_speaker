@@ -298,7 +298,7 @@ bool TwoWire::writeBytes(const uint8_t address, const std::span<const uint8_t> t
     return (err == ESP_OK);
 }
 
-bool TwoWire::writeRead(const uint8_t address, const std::span<const uint8_t> tx_data, const std::span<uint8_t> rx_data)
+bool TwoWire::writeRead(const uint8_t address, const std::span<const uint8_t> tx_data, const std::span<uint8_t> rx_data, const bool allow_retry)
 {
     if (tx_data.empty() || rx_data.empty()) {
         return false;
@@ -323,7 +323,7 @@ bool TwoWire::writeRead(const uint8_t address, const std::span<const uint8_t> tx
             rx_data.data(), rx_data.size(),
             kI2cTransactionTimeoutMs
         );
-    });
+    }, allow_retry);
 
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "I2C writeRead to 0x%02X failed (tx=%zu, rx=%zu): %s",

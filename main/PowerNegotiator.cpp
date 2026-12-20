@@ -62,7 +62,15 @@ void PowerNegotiator::prepareForNegotiation(const bool use_interrupts, std::atom
     negotiation_ready.store(false);
     if (use_interrupts) {
         uint32_t cleared_bits = 0;
-        xTaskNotifyWait(0, std::to_underlying(RotoEvent::Ready), &cleared_bits, 0);
+        const BaseType_t res = xTaskNotifyWait(0, std::to_underlying(RotoEvent::Ready), &cleared_bits, 0);
+        // xTaskNotifyWait consumes pending state even for uncleared bits; re-post non-Ready events
+        const uint32_t preserve_mask =
+            std::to_underlying(RotoEvent::NewPdo) |
+            std::to_underlying(RotoEvent::Fault) |
+            std::to_underlying(RotoEvent::Shutdown);
+        if (res == pdTRUE && (cleared_bits & preserve_mask) != 0) {
+            xTaskNotify(xTaskGetCurrentTaskHandle(), cleared_bits & preserve_mask, eSetBits);
+        }
     }
 }
 
@@ -72,7 +80,8 @@ bool PowerNegotiator::waitForContractSettling(
     const uint32_t target_current_ma,
     const bool vout_isolated,
     const std::atomic<bool> &fault_active,
-    const uint32_t timeout_ms)
+    const uint32_t timeout_ms,
+    const std::atomic<bool> *const shutdown_requested)
 {
     const TickType_t start_tick     = xTaskGetTickCount();
     const TickType_t deadline_ticks = pdMS_TO_TICKS(timeout_ms);
@@ -84,14 +93,14 @@ bool PowerNegotiator::waitForContractSettling(
     uint32_t attempt = 0;
 
     while (true) {
-        if (fault_active.load()) {
-            ESP_LOGE(TAG, "Aborting contract settling: hardware fault active.");
+        if (fault_active.load() || (shutdown_requested != nullptr && shutdown_requested->load())) {
+            ESP_LOGE(TAG, "Aborting contract settling: fault or shutdown active.");
             return false;
         }
 
         if (use_interrupts) {
             uint32_t notified_bits = 0;
-            // Clear only Ready on exit so Fault/Shutdown remain visible to appTaskLoop()
+            // Clear only Ready on exit; re-post NewPdo/Fault/Shutdown so pending state stays armed for appTaskLoop()
             const BaseType_t res = xTaskNotifyWait(
                 0,
                 std::to_underlying(RotoEvent::Ready),
@@ -99,6 +108,13 @@ bool PowerNegotiator::waitForContractSettling(
                 pdMS_TO_TICKS(kSettlePollIntervalMs)
             );
             if (res == pdTRUE) {
+                const uint32_t preserve_mask =
+                    std::to_underlying(RotoEvent::NewPdo) |
+                    std::to_underlying(RotoEvent::Fault) |
+                    std::to_underlying(RotoEvent::Shutdown);
+                if ((notified_bits & preserve_mask) != 0) {
+                    xTaskNotify(xTaskGetCurrentTaskHandle(), notified_bits & preserve_mask, eSetBits);
+                }
                 if (notified_bits & (std::to_underlying(RotoEvent::Fault) | std::to_underlying(RotoEvent::Shutdown))) {
                     ESP_LOGE(TAG, "Aborting contract settling: Fault/Shutdown notification received.");
                     return false;
@@ -113,8 +129,8 @@ bool PowerNegotiator::waitForContractSettling(
             vTaskDelay(pdMS_TO_TICKS(kSettlePollIntervalMs));
         }
 
-        if (fault_active.load()) {
-            ESP_LOGE(TAG, "Aborting contract settling: hardware fault active.");
+        if (fault_active.load() || (shutdown_requested != nullptr && shutdown_requested->load())) {
+            ESP_LOGE(TAG, "Aborting contract settling: fault or shutdown active.");
             return false;
         }
 
@@ -244,7 +260,11 @@ CandidateList PowerNegotiator::buildCandidateList() const noexcept
         if (achievable_mv >= floor_mv && achievable_mv <= ceiling_mv &&
             achievable_mv >= entry.min_mv && list.count < list.items.size()) {
             const uint32_t safe_ma = calculateSafeCurrent(achievable_mv, entry.max_ma);
-            if (safe_ma > 0) {
+            // AP33772S Bin 0 encodes 1'000 mA minimum; reject candidates whose min request exceeds ceilings
+            constexpr uint32_t kMinRepresentableCurrentMa = 1'000u;
+            const uint32_t power_limit_ma = (achievable_mv > 0) ? ((_config.max_power_w * 1'000u) / achievable_mv) : 0u;
+            const uint32_t config_limit_ma = std::min(_config.max_current_ma, power_limit_ma);
+            if (safe_ma >= kMinRepresentableCurrentMa && config_limit_ma >= kMinRepresentableCurrentMa) {
                 list.items[list.count++] = { entry, achievable_mv, safe_ma };
             }
         }
@@ -296,7 +316,8 @@ bool PowerNegotiator::attemptCandidate(
     const bool vout_isolated,
     std::atomic<bool> &avs_active,
     std::atomic<bool> &negotiation_ready,
-    const std::atomic<bool> &fault_active)
+    const std::atomic<bool> &fault_active,
+    const std::atomic<bool> *const shutdown_requested)
 {
     const auto &entry = cand.entry;
     const uint32_t req_mv = cand.target_voltage_mv;
@@ -331,7 +352,7 @@ bool PowerNegotiator::attemptCandidate(
     }
 
     const uint32_t deadline_ms = entry.is_epr ? kEprContractTimeoutMs : kSprContractTimeoutMs;
-    if (waitForContractSettling(use_interrupts, req_mv, req_ma, vout_isolated, fault_active, deadline_ms)) {
+    if (waitForContractSettling(use_interrupts, req_mv, req_ma, vout_isolated, fault_active, deadline_ms, shutdown_requested)) {
         if (entry.is_apdo && entry.is_epr) {
             avs_active.store(true);
         }
@@ -363,7 +384,8 @@ bool PowerNegotiator::negotiate(
     std::atomic<bool> &negotiation_ready,
     const std::atomic<bool> &fault_active,
     const bool vout_isolated,
-    const bool use_interrupts)
+    const bool use_interrupts,
+    const std::atomic<bool> *const shutdown_requested)
 {
     ESP_LOGI(TAG, "==================================================");
     ESP_LOGI(TAG, " USB-PD Contract Negotiation Starting");
@@ -405,10 +427,10 @@ bool PowerNegotiator::negotiate(
         if (esp_task_wdt_status(nullptr) == ESP_OK) {
             (void)esp_task_wdt_reset();
         }
-        if (fault_active.load()) {
+        if (fault_active.load() || (shutdown_requested != nullptr && shutdown_requested->load())) {
             break;
         }
-        if (attemptCandidate(cand, use_interrupts, vout_isolated, avs_active, negotiation_ready, fault_active)) {
+        if (attemptCandidate(cand, use_interrupts, vout_isolated, avs_active, negotiation_ready, fault_active, shutdown_requested)) {
             return true;
         }
     }
