@@ -167,10 +167,17 @@ esp_err_t RotoPDController::begin()
     }
 
     const auto vselmin_rb = _pd.tryReadVSELMIN();
-    if (!vselmin_rb.has_value() || *vselmin_rb != _config.negotiation.min_voltage_mv) {
+    // VSELMIN register has 200 mV granularity clamped to [9'000, 24'000] mV
+    constexpr uint32_t kVselminStepMv = 200;
+    const uint32_t clamped_min_mv =
+        (_config.negotiation.min_voltage_mv < ROTOPD_MIN_VOLTAGE_MV) ? ROTOPD_MIN_VOLTAGE_MV :
+        (_config.negotiation.min_voltage_mv > ROTOPD_MAX_VOLTAGE_MV) ? ROTOPD_MAX_VOLTAGE_MV :
+        _config.negotiation.min_voltage_mv;
+    const uint32_t vselmin_expected = (clamped_min_mv / kVselminStepMv) * kVselminStepMv;
+    if (!vselmin_rb.has_value() || *vselmin_rb != vselmin_expected) {
         ESP_LOGE(TAG, "VSELMIN readback verification failed (%lu mV, expected %lu mV)!",
                  static_cast<unsigned long>(vselmin_rb.value_or(0)),
-                 static_cast<unsigned long>(_config.negotiation.min_voltage_mv));
+                 static_cast<unsigned long>(vselmin_expected));
         return ESP_FAIL;
     }
 
@@ -466,7 +473,7 @@ bool RotoPDController::setOutput(const bool enable)
         bool enabled = false;
         {
             std::lock_guard<std::mutex> lock(_output_state_mutex);
-            if (_fault_active.load() || _isolation_pending.load()) {
+            if (_fault_active.load() || _isolation_pending.load() || !_running.load() || _shutdown_requested.load()) {
                 if (_pd.setOutput(0)) {
                     _output_enabled.store(false);
                     _isolation_pending.store(false);
@@ -670,6 +677,9 @@ void RotoPDController::safetyTaskLoop()
             const TickType_t interval = pdMS_TO_TICKS(avs ? _config.keepalive_ms : kPpsKeepaliveMs);
             const TickType_t elapsed  = xTaskGetTickCount() - last_keepalive_tick;
             wait_ticks = (elapsed >= interval) ? 0 : (interval - elapsed);
+        } else if (_negotiation_in_progress.load()) {
+            // Wake periodically during EPR negotiation so newly armed AVS keep-alive fires on time
+            wait_ticks = pdMS_TO_TICKS(_config.keepalive_ms);
         }
 
         uint32_t events = 0;
@@ -801,7 +811,13 @@ void RotoPDController::appTaskLoop()
 
         // Reactive NEWPDO handling (EPR Wave 2, multi-port reallocation, or slow powerbanks)
         if (woken == pdTRUE && hasFlag(events, RotoEvent::NewPdo)) {
-            if (_pd.readSourceCapabilities()) {
+            const bool caps_ok = _pd.readSourceCapabilities() || _pd.readSourceCapabilities();
+            if (!caps_ok) {
+                ESP_LOGE(TAG, "NEWPDO source capabilities read failed after retry; isolating VOUT.");
+                latchFaultAndIsolate();
+                continue;
+            }
+            {
                 const auto best = _negotiator.selectBestCandidate();
                 if (!best.has_value()) {
                     ESP_LOGE(TAG, "Re-advertised capabilities no longer support >= 9.0V! Isolating VOUT.");
