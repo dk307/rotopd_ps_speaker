@@ -333,8 +333,21 @@ void RotoPDController::stop()
     _safety_task_handle.store(nullptr, std::memory_order_release);
     _app_task_handle.store(nullptr, std::memory_order_release);
 
-    if (!setOutput(false)) {
-        ESP_LOGE(TAG, "Failed to isolate VOUT during stop(); isolation remains pending.");
+    constexpr uint32_t kStopIsolationRetries = 3;
+    constexpr uint32_t kStopRetryDelayMs     = 20;
+    bool isolated = false;
+    for (uint32_t retry = 0; retry < kStopIsolationRetries; ++retry) {
+        if (setOutput(false)) {
+            isolated = true;
+            break;
+        }
+        if (retry + 1 < kStopIsolationRetries) {
+            vTaskDelay(pdMS_TO_TICKS(kStopRetryDelayMs));
+        }
+    }
+    if (!isolated) {
+        ESP_LOGE(TAG, "Failed to isolate VOUT during stop() after %lu attempts; isolation remains pending.",
+                 static_cast<unsigned long>(kStopIsolationRetries));
         return;
     }
     ESP_LOGI(TAG, "RotoPD Controller stopped safely.");
@@ -446,7 +459,7 @@ bool RotoPDController::setOutput(const bool enable)
                      static_cast<unsigned long>(v_after),
                      static_cast<unsigned long>(ROTOPD_VBUS_UVP_CUTOFF_MV),
                      static_cast<unsigned long>(ROTOPD_VBUS_OVP_CUTOFF_MV));
-            (void)isolateOutput();
+            latchFaultAndIsolate();
             return false;
         }
 
@@ -634,6 +647,11 @@ void RotoPDController::safetyTaskLoop()
             vTaskDelay(pdMS_TO_TICKS(kI2cFailureBackoffMs));
             continue;
         }
+        // Do not sleep on edge-triggered ISR while PD_INT remains latched HIGH
+        if (gpio_get_level(_config.int_gpio) == 1) {
+            taskYIELD();
+            continue;
+        }
 
         // 2. Compute exact sleep duration; reset timer cleanly on inactive -> active edge
         const bool avs = !_fault_active.load() && _avs_active.load();
@@ -783,7 +801,9 @@ void RotoPDController::appTaskLoop()
                 const auto best = _negotiator.selectBestCandidate();
                 if (!best.has_value()) {
                     ESP_LOGE(TAG, "Re-advertised capabilities no longer support >= 9.0V! Isolating VOUT.");
-                    (void)setOutput(false);
+                    if (!setOutput(false)) {
+                        latchFaultAndIsolate();
+                    }
                     _avs_active.store(false);
                     _pd.clearActiveApdo();
                     _negotiator.clearActiveContract();
