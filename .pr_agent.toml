@@ -1,0 +1,51 @@
+[config]
+model = "openrouter/@preset/code-review"
+fallback_models = []
+max_model_tokens = 512000
+custom_model_max_tokens = 512000
+enable_large_pr_handling = true
+repo_context_files = ["AGENTS.md", "README.md", "ROTOPD_150W_PLAN.md"]
+repo_context_max_lines = 10000
+repo_context_from_default_branch = false
+
+[pr_reviewer]
+require_tests_review = true
+require_security_review = true
+require_estimate_effort_to_review = true
+enable_review_labels_effort = true
+enable_review_labels_security = true
+persistent_comment = false
+extra_instructions = """
+Perform a high-effort, rigorous, and thorough code review for an ESP32-S3 (ESP-IDF v6.1, GCC 15, C++23) USB-C PD 3.1 power controller driving a CentyLab RotoPD 150W (Diodes AP33772S @ I2C 0x52) breakout board.
+Evaluate every file, hunk, and line against the repository invariants in AGENTS.md:
+1. Strict Output Voltage Safety Envelope [9.0 V - 24.0 V]: Verify negotiated contracts and VSELMIN stay strictly within [9'000 mV, 24'000 mV], live ADC UVP/OVP bounds stay consistent (8'300 mV / 25'500 mV), OVPTHR (+1'440 mV) / OTPTHR (85 C) remain calibrated, and setOutput(1) requires BOTH safe VREQ and safe VOLTAGE (never inverted OR logic).
+2. Boot Lockout & Active-HIGH Interrupt Discipline: Verify CMD_SYSTEM = 0x11 (VOUT OFF) and VSELMIN = 9'000 mV are written and verified via readback on startup, GPIO12 uses GPIO_INTR_POSEDGE with GPIO_PULLDOWN_ENABLE, tasks are created BEFORE registering the ESP_INTR_FLAG_IRAM ISR, task handles are std::atomic<TaskHandle_t>, and Core 0 drains latched INT == 1 before sleeping.
+3. USB-PD 3.1 Protocol & Keep-Alive Correctness: Verify currentMap() clamps 5.0 A to bin 15 (0x0F), PDO decoding uses shift-based uint16_t parsing (zero union UB under -O2) enforcing DETECT == 1 and valid vmin_raw (1 or 2), EPR AVS keep-alive runs at 350 ms (inside 250-500 ms tSinkEPRKeepAlive) and SPR PPS keep-alive at 3'000 ms (well under 10 s tPPSRequest), stale APDO RDOs are cleared on failure or < 9.0 V downgrade, and CMD_PD_MSGRLT >= 2 fast-fails negotiation.
+4. Dual-Core Concurrency, I2C Integrity & Watchdog Safety: Verify shared TwoWire uses StaticSemaphore_t and i2c_master_bus_reset() recovery, all register mutators return [[nodiscard]] bool without ignoring write errors, fallible reads return std::optional instead of masquerading as 0, Core 0 wakes on SafetyEvent::ScheduleChanged, Ready forwarding is gated during negotiation, esp_task_wdt_reset() is fed safely during multi-candidate negotiation, and stop() uses EventGroup teardown.
+5. Modern C++23 Rules (AGENTS.md Section 4): Zero #define macros, no magic numbers (localized constexpr), std::optional over out-parameters, std::array / std::span over raw C arrays/buffers, enum class with std::to_underlying, const/noexcept/[[nodiscard]] correctness, and digit separators.
+6. Hardware & Platform Hygiene: Preserve SYSTEM_WIFI_CLK_I2C_CLK_EN (BIT 5) and RNG (BIT 15) in EspRadio::disableAll(), reverse shutdown order (clock gate -> reset -> isolate -> power-down), and keep J4 8-pin / GPIO 10-11-12 documentation consistent.
+
+Prioritize real hardware safety, concurrency, protocol, and correctness bugs over subjective style nitpicks.
+Include a dedicated "How Code Can Be Simplified" evaluation identifying duplicated logic to unify, over-engineered abstractions to flatten, and unnecessary code to remove while preserving safety invariants.
+"""
+
+[pr_code_suggestions]
+focus_only_on_problems = false
+committable_code_suggestions = true
+num_code_suggestions_per_chunk = 4
+publish_output_no_suggestions = false
+persistent_comment = false
+extra_instructions = """
+Suggest concrete, committable C++23 improvements adhering to AGENTS.md:
+1. Error & I2C Safety: Return [[nodiscard]] bool from mutators and std::optional<T> from fallible reads; never discard I2C write errors or cache active RDO state on NACK.
+2. C++23 Simplification: Use std::optional::transform, std::ranges algorithms, std::span views, std::to_underlying helpers, and shared register read/modify helpers to eliminate boilerplate.
+3. Zero-Heap & Zero-Delay: Replace dynamic allocations or blind sleeps with fixed std::array buffers, event-driven xTaskNotifyWait, or hardware bus recovery.
+4. Safety Invariants: Preserve the [9.0 V, 24.0 V] contract envelope, 5.0 A clamping, dual-core task/ISR ordering, and keep-alive scheduling in every suggestion.
+"""
+
+[github_action_config]
+auto_review = true
+auto_describe = false
+auto_improve = false
+handle_push_trigger = true
+push_commands = ["/review"]
