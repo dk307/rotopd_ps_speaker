@@ -1,0 +1,778 @@
+#include "RotoPDController.h"
+#include "esp_log.h"
+#include "esp_task_wdt.h"
+#include <array>
+#include <utility>
+
+static const char *TAG = "ROTOPD_CTL";
+
+namespace {
+
+template <typename EnumT>
+[[nodiscard]] constexpr bool hasFlag(const uint32_t mask, const EnumT flag) noexcept
+{
+    return (mask & std::to_underlying(flag)) != 0;
+}
+
+} // namespace
+
+RotoPDController::RotoPDController(TwoWire &wire, const RotoPDConfig &config)
+    : _config(config),
+      _wire(wire),
+      _pd(wire),
+      _negotiator(_pd, config.negotiation)
+{
+    _exit_event_group = xEventGroupCreateStatic(&_exit_event_group_buf);
+}
+
+RotoPDController::~RotoPDController()
+{
+    stop();
+}
+
+esp_err_t RotoPDController::initGpioInterrupt()
+{
+    gpio_config_t io_conf = {};
+    io_conf.intr_type = GPIO_INTR_POSEDGE;        // Rising edge trigger (Active-HIGH)
+    io_conf.pin_bit_mask = (1ULL << _config.int_gpio);
+    io_conf.mode = GPIO_MODE_INPUT;
+    io_conf.pull_down_en = GPIO_PULLDOWN_ENABLE;  // Keep peak pin voltage <= 3.28V and prevent float
+    io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
+
+    esp_err_t err = gpio_config(&io_conf);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to configure GPIO %d: %s", _config.int_gpio, esp_err_to_name(err));
+        return err;
+    }
+
+    // Install IRAM-safe ISR service if not already installed
+    err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "Failed to install GPIO ISR service: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = gpio_isr_handler_add(_config.int_gpio, isrTrampoline, this);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to add ISR handler for GPIO %d: %s", _config.int_gpio, esp_err_to_name(err));
+        return err;
+    }
+
+    ESP_LOGI(TAG, "Hardware interrupt configured on GPIO %d (Active-HIGH, Rising Edge).", _config.int_gpio);
+    return ESP_OK;
+}
+
+void IRAM_ATTR RotoPDController::isrTrampoline(void *arg)
+{
+    auto *self = static_cast<RotoPDController *>(arg);
+    self->handleGpioInterrupt();
+}
+
+void IRAM_ATTR RotoPDController::handleGpioInterrupt()
+{
+    BaseType_t high_task_wakeup = pdFALSE;
+    if (TaskHandle_t h = _safety_task_handle.load(std::memory_order_acquire); h != nullptr) {
+        xTaskNotifyFromISR(h, std::to_underlying(SafetyEvent::IrqFired), eSetBits, &high_task_wakeup);
+        portYIELD_FROM_ISR(high_task_wakeup);
+    }
+}
+
+void RotoPDController::notifySafetyScheduleChanged() noexcept
+{
+    if (TaskHandle_t h = _safety_task_handle.load(std::memory_order_acquire); h != nullptr) {
+        xTaskNotify(h, std::to_underlying(SafetyEvent::ScheduleChanged), eSetBits);
+    }
+}
+
+void RotoPDController::safetyTaskTrampoline(void *arg)
+{
+    auto *self = static_cast<RotoPDController *>(arg);
+    self->safetyTaskLoop();
+}
+
+void RotoPDController::appTaskTrampoline(void *arg)
+{
+    auto *self = static_cast<RotoPDController *>(arg);
+    self->appTaskLoop();
+}
+
+esp_err_t RotoPDController::begin()
+{
+    // Verify shared TwoWire I2C bus was initialized externally
+    if (!_wire.isInitialized()) {
+        ESP_LOGE(TAG, "TwoWire bus is not initialized! Initialize Wire.begin(...) before calling RotoPDController::begin().");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // Non-destructive I2C presence check with 100ms retries up to 2s while AP33772S powers up
+    constexpr int      kProbeTimeoutMs          = 50;
+    constexpr uint32_t kI2cReadyTimeoutMs       = 2'000;
+    constexpr uint32_t kI2cProbeRetryIntervalMs = 100;
+
+    const TickType_t start_tick = xTaskGetTickCount();
+    const TickType_t deadline_ticks = pdMS_TO_TICKS(kI2cReadyTimeoutMs);
+    uint32_t attempt = 0;
+    bool detected = false;
+
+    while (true) {
+        ++attempt;
+        if (_wire.probe(AP33772S_ADDRESS, kProbeTimeoutMs)) {
+            detected = true;
+            break;
+        }
+
+        const TickType_t elapsed_ticks = xTaskGetTickCount() - start_tick;
+        if (elapsed_ticks >= deadline_ticks) {
+            break;
+        }
+
+        const uint32_t elapsed_ms = static_cast<uint32_t>(pdTICKS_TO_MS(elapsed_ticks));
+        ESP_LOGW(TAG, "AP33772S (0x%02X) not ready yet (attempt %lu, elapsed %lu ms / %lu ms). Retrying in %lu ms...",
+                 AP33772S_ADDRESS,
+                 static_cast<unsigned long>(attempt),
+                 static_cast<unsigned long>(elapsed_ms),
+                 static_cast<unsigned long>(kI2cReadyTimeoutMs),
+                 static_cast<unsigned long>(kI2cProbeRetryIntervalMs));
+        vTaskDelay(pdMS_TO_TICKS(kI2cProbeRetryIntervalMs));
+    }
+
+    if (!detected) {
+        ESP_LOGE(TAG, "AP33772S not detected at 0x%02X after %lu attempt(s) (%lu ms)! Running bus scan...",
+                 AP33772S_ADDRESS,
+                 static_cast<unsigned long>(attempt),
+                 static_cast<unsigned long>(kI2cReadyTimeoutMs));
+        _wire.scanBus();
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    // IMMEDIATE HARDWARE STARTUP SAFETY LOCKOUT (ahead of startup banners):
+    // 1. Force VOUT switch OFF immediately (CMD_SYSTEM = 0x11).
+    // 2. Set VSELMIN = 9000mV (0x2D) and verify silicon readback.
+    if (!_pd.setOutput(0)) {
+        ESP_LOGE(TAG, "Failed to command initial VOUT OFF (CMD_SYSTEM=0x11)!");
+        return ESP_FAIL;
+    }
+    _output_enabled.store(false);
+    ESP_LOGI(TAG, "Startup safety: VOUT switched OFF (CMD_SYSTEM=0x11, elapsed %lu ms).",
+             static_cast<unsigned long>(pdTICKS_TO_MS(xTaskGetTickCount() - start_tick)));
+
+    if (!_pd.setVSELMIN(_config.negotiation.min_voltage_mv)) {
+        ESP_LOGE(TAG, "Failed to program initial VSELMIN safety lockout!");
+        return ESP_FAIL;
+    }
+
+    const auto vselmin_rb = _pd.tryReadVSELMIN();
+    if (!vselmin_rb.has_value() || *vselmin_rb < ROTOPD_MIN_VOLTAGE_MV) {
+        ESP_LOGE(TAG, "VSELMIN readback verification failed (%lu mV < %lu mV)!",
+                 static_cast<unsigned long>(vselmin_rb.value_or(0)),
+                 static_cast<unsigned long>(ROTOPD_MIN_VOLTAGE_MV));
+        return ESP_FAIL;
+    }
+
+    // Ensure EPR & PPS/AVS capability bits remain enabled across warm resets
+    if (!_pd.setPdConfig(Ap33772PdConfig::EprModeEn | Ap33772PdConfig::PpsAvsEn)) {
+        ESP_LOGE(TAG, "Failed to configure CMD_PDCONFIG!");
+        return ESP_FAIL;
+    }
+    const auto pdcfg_rb = _pd.tryReadPdConfig();
+    constexpr uint8_t kRequiredPdCfg =
+        std::to_underlying(Ap33772PdConfig::EprModeEn | Ap33772PdConfig::PpsAvsEn);
+    if (!pdcfg_rb.has_value() || ((*pdcfg_rb & kRequiredPdCfg) != kRequiredPdCfg)) {
+        ESP_LOGE(TAG, "CMD_PDCONFIG readback verification failed (0x%02X)!", pdcfg_rb.value_or(0));
+        return ESP_FAIL;
+    }
+
+    // Calibrate silicon OVP (+1440 mV -> 25.44V at 24V) & OTP (85 C) before enabling protections
+    constexpr uint32_t kCalibratedOvpOffsetMv = 1'440;
+    constexpr uint32_t kSafeOtpCeilingC       = 85;
+    if (!_pd.setOVPTHR(kCalibratedOvpOffsetMv) || !_pd.setOTPTHR(kSafeOtpCeilingC)) {
+        ESP_LOGE(TAG, "Failed to program silicon OVPTHR/OTPTHR thresholds!");
+        return ESP_FAIL;
+    }
+    const int ovp_rb = _pd.readOVPTHR();
+    const int otp_rb = _pd.readOTPTHR();
+    if (ovp_rb != static_cast<int>(kCalibratedOvpOffsetMv) || otp_rb != static_cast<int>(kSafeOtpCeilingC)) {
+        ESP_LOGE(TAG, "Threshold readback verification failed (OVPTHR=%d mV, OTPTHR=%d C)!", ovp_rb, otp_rb);
+        return ESP_FAIL;
+    }
+
+    // Enable hardware protection engines (OVP, OCP, OTP, UVP) and arm interrupt mask
+    constexpr Ap33772Config kRequiredConfig =
+        Ap33772Config::OvpEn | Ap33772Config::OcpEn | Ap33772Config::OtpEn | Ap33772Config::UvpEn;
+    constexpr Ap33772Mask kRequiredMask =
+        Ap33772Mask::Started | Ap33772Mask::Ready | Ap33772Mask::NewPdo |
+        Ap33772Mask::Ocp | Ap33772Mask::Ovp | Ap33772Mask::Otp | Ap33772Mask::Uvp;
+
+    if (!_pd.setConfig(kRequiredConfig) || !_pd.setMask(kRequiredMask)) {
+        ESP_LOGE(TAG, "Failed to arm CMD_CONFIG / CMD_MASK!");
+        return ESP_FAIL;
+    }
+
+    const auto cfg_rb  = _pd.tryReadConfig();
+    const auto mask_rb = _pd.tryReadMask();
+    if (!cfg_rb.has_value() || ((*cfg_rb & std::to_underlying(kRequiredConfig)) != std::to_underlying(kRequiredConfig)) ||
+        !mask_rb.has_value() || ((*mask_rb & std::to_underlying(kRequiredMask)) != std::to_underlying(kRequiredMask))) {
+        ESP_LOGE(TAG, "Protection register readback verification failed (CONFIG=0x%02X, MASK=0x%02X)!",
+                 cfg_rb.value_or(0), mask_rb.value_or(0));
+        return ESP_FAIL;
+    }
+
+    // Clear any pre-boot latched STATUS flags before starting tasks & ISR
+    std::array<uint8_t, 1> init_status{ 0 };
+    const std::array<uint8_t, 1> status_cmd{ CMD_STATUS };
+    (void)_wire.writeRead(AP33772S_ADDRESS, status_cmd, init_status);
+
+    const uint32_t detect_ms = static_cast<uint32_t>(pdTICKS_TO_MS(xTaskGetTickCount() - start_tick));
+    ESP_LOGI(TAG, "==================================================");
+    ESP_LOGI(TAG, " RotoPD 150W USB-PD 3.1 Controller Ready (0x%02X in %lu ms)", AP33772S_ADDRESS, static_cast<unsigned long>(detect_ms));
+    ESP_LOGI(TAG, " Target: %.1fV | Contract Min: %.1fV | Live UVP: %.1fV | Max: %luW",
+             static_cast<float>(_config.negotiation.target_voltage_mv) / 1000.0f,
+             static_cast<float>(_config.negotiation.min_voltage_mv) / 1000.0f,
+             static_cast<float>(ROTOPD_VBUS_UVP_CUTOFF_MV) / 1000.0f,
+             static_cast<unsigned long>(_config.negotiation.max_power_w));
+    ESP_LOGI(TAG, " Silicon Locked: VOUT=OFF, VSELMIN=%lu mV, OVPTHR=+1440mV, OTPTHR=85C, MASK=0x%02X, CONFIG=0x%02X",
+             static_cast<unsigned long>(*vselmin_rb), *mask_rb, *cfg_rb);
+    ESP_LOGI(TAG, "==================================================");
+
+    xEventGroupClearBits(_exit_event_group, kSafetyExitedBit | kAppExitedBit);
+    _running.store(true);
+
+    // 1. Launch Core 0 Safety Task BEFORE enabling GPIO ISR so handles are valid
+    TaskHandle_t safety_h = nullptr;
+    const BaseType_t res_safety = xTaskCreatePinnedToCore(
+        safetyTaskTrampoline,
+        "rotopd_safety",
+        _config.safety_stack_size,
+        this,
+        _config.safety_prio,
+        &safety_h,
+        _config.safety_core_id
+    );
+    if (res_safety != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create Safety Task on Core %d", _config.safety_core_id);
+        _running.store(false);
+        xEventGroupSetBits(_exit_event_group, kSafetyExitedBit | kAppExitedBit);
+        return ESP_FAIL;
+    }
+    _safety_task_handle.store(safety_h, std::memory_order_release);
+
+    // 2. Launch Core 1 Application Task
+    TaskHandle_t app_h = nullptr;
+    const BaseType_t res_app = xTaskCreatePinnedToCore(
+        appTaskTrampoline,
+        "rotopd_app",
+        _config.app_stack_size,
+        this,
+        _config.app_prio,
+        &app_h,
+        _config.app_core_id
+    );
+    if (res_app != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create Application Task on Core %d", _config.app_core_id);
+        xEventGroupSetBits(_exit_event_group, kAppExitedBit);
+        stop();
+        return ESP_FAIL;
+    }
+    _app_task_handle.store(app_h, std::memory_order_release);
+
+    // 3. Register Active-HIGH PD_INT ISR after tasks exist
+    const esp_err_t err = initGpioInterrupt();
+    if (err != ESP_OK) {
+        stop();
+        return err;
+    }
+
+    // Wake Core 0 once in case PD_INT asserted while tasks were starting
+    if (gpio_get_level(_config.int_gpio) == 1) {
+        xTaskNotify(safety_h, std::to_underlying(SafetyEvent::IrqFired), eSetBits);
+    }
+
+    ESP_LOGI(TAG, "RotoPD Controller started successfully on dual cores (Core 0 Safety, Core 1 App).");
+    return ESP_OK;
+}
+
+void RotoPDController::stop()
+{
+    if (!_running.exchange(false)) return;
+
+    gpio_isr_handler_remove(_config.int_gpio);
+
+    if (TaskHandle_t h = _safety_task_handle.load(std::memory_order_acquire); h != nullptr) {
+        xTaskNotify(h, std::to_underlying(SafetyEvent::Shutdown), eSetBits);
+    }
+    if (TaskHandle_t h = _app_task_handle.load(std::memory_order_acquire); h != nullptr) {
+        xTaskNotify(h, std::to_underlying(RotoEvent::Shutdown), eSetBits);
+    }
+
+    // Zero-delay EventGroup synchronization for race-free teardown
+    constexpr uint32_t kShutdownWaitTimeoutMs = 500;
+    (void)xEventGroupWaitBits(
+        _exit_event_group,
+        kSafetyExitedBit | kAppExitedBit,
+        pdFALSE,
+        pdTRUE,
+        pdMS_TO_TICKS(kShutdownWaitTimeoutMs)
+    );
+
+    _safety_task_handle.store(nullptr, std::memory_order_release);
+    _app_task_handle.store(nullptr, std::memory_order_release);
+
+    setOutput(false);
+    ESP_LOGI(TAG, "RotoPD Controller stopped safely.");
+}
+
+bool RotoPDController::setOutput(const bool enable)
+{
+    if (enable) {
+        if (_fault_active.load()) {
+            ESP_LOGE(TAG, "Refusing to enable VOUT: Fault condition is currently active!");
+            return false;
+        }
+
+        const auto v_req_opt = _pd.tryReadVREQ();
+        if (!v_req_opt.has_value()) {
+            ESP_LOGE(TAG, "Refusing to enable VOUT: Failed to read VREQ over I2C.");
+            return false;
+        }
+        const uint32_t v_req = *v_req_opt;
+
+        // HARD CONTRACT FLOOR: Negotiated contract VREQ must NEVER be < 9.0V or > 24.0V
+        if (v_req < ROTOPD_MIN_VOLTAGE_MV || v_req > ROTOPD_MAX_VOLTAGE_MV) {
+            ESP_LOGE(TAG, "Refusing to enable VOUT: Negotiated VREQ (%lu mV) outside [%lu mV, %lu mV]!",
+                     static_cast<unsigned long>(v_req),
+                     static_cast<unsigned long>(ROTOPD_MIN_VOLTAGE_MV),
+                     static_cast<unsigned long>(ROTOPD_MAX_VOLTAGE_MV));
+            return false;
+        }
+
+        ESP_LOGI(TAG, "Enabling VOUT switch (negotiated VREQ = %lu mV within [%lu mV, %lu mV])...",
+                 static_cast<unsigned long>(v_req),
+                 static_cast<unsigned long>(ROTOPD_MIN_VOLTAGE_MV),
+                 static_cast<unsigned long>(ROTOPD_MAX_VOLTAGE_MV));
+        if (!_pd.setOutput(1)) {
+            ESP_LOGE(TAG, "Driver refused to enable VOUT switch.");
+            return false;
+        }
+
+        // Verify live output voltage immediately first (0 ms mandatory sleep), polling only if still ramping
+        constexpr uint32_t kMaxEnablePollAttempts = 20;
+        constexpr uint32_t kEnablePollIntervalMs  = 10; // 1 tick at 100 Hz
+        uint32_t v_after = 0;
+        bool verified = false;
+        for (uint32_t attempt = 0; attempt <= kMaxEnablePollAttempts; ++attempt) {
+            if (_fault_active.load()) {
+                break;
+            }
+            if (const auto v_opt = _pd.tryReadVoltage(); v_opt.has_value()) {
+                v_after = *v_opt;
+                if (v_after >= ROTOPD_VBUS_UVP_CUTOFF_MV && v_after <= ROTOPD_VBUS_OVP_CUTOFF_MV) {
+                    verified = true;
+                    break;
+                }
+                if (v_after > ROTOPD_VBUS_OVP_CUTOFF_MV) {
+                    break;
+                }
+            }
+            if (attempt < kMaxEnablePollAttempts) {
+                vTaskDelay(pdMS_TO_TICKS(kEnablePollIntervalMs));
+            }
+        }
+
+        if (!verified) {
+            ESP_LOGE(TAG, "POST-ENABLE TRIP: VOUT (%lu mV) outside safe window [%lu mV, %lu mV]! Forcing VOUT OFF.",
+                     static_cast<unsigned long>(v_after),
+                     static_cast<unsigned long>(ROTOPD_VBUS_UVP_CUTOFF_MV),
+                     static_cast<unsigned long>(ROTOPD_VBUS_OVP_CUTOFF_MV));
+            (void)_pd.setOutput(0);
+            _output_enabled.store(false);
+            return false;
+        }
+
+        _output_enabled.store(true);
+        notifySafetyScheduleChanged();
+        ESP_LOGI(TAG, ">>> VOUT IS NOW ENERGIZED (%lu mV)! <<<", static_cast<unsigned long>(v_after));
+        return true;
+    } else {
+        const bool ok = _pd.setOutput(0);
+        _output_enabled.store(false);
+        if (ok) {
+            ESP_LOGI(TAG, "VOUT power switch turned OFF (isolated).");
+        } else {
+            ESP_LOGE(TAG, "Failed to command VOUT OFF over I2C (bus unavailable)!");
+        }
+        return ok;
+    }
+}
+
+RotoPDTelemetry RotoPDController::getTelemetry() const noexcept
+{
+    RotoPDTelemetry t;
+    t.voltage_mv = _vbus_mv.load();
+    t.current_ma = _current_ma.load();
+    t.temperature_c = _temperature_c.load();
+    t.power_w = (static_cast<float>(t.voltage_mv) * static_cast<float>(t.current_ma)) / 1'000'000.0f;
+    t.output_enabled = _output_enabled.load();
+    t.fault_active = _fault_active.load();
+    t.avs_active = _avs_active.load();
+    t.pps_active = _pd.isPPSActive();
+    t.negotiation_ready = _negotiation_ready.load();
+    return t;
+}
+
+bool RotoPDController::waitForSourceCapabilities(const uint32_t timeout_ms)
+{
+    // 0. Fast-fail on non-PD legacy 5V sources via CMD_OPMODE (0 ms delay)
+    if (const auto opmode = _pd.tryReadOpMode(); opmode.has_value()) {
+        const bool is_legacy = (*opmode & std::to_underlying(Ap33772OpMode::LgcyMod)) != 0;
+        const bool is_pd     = (*opmode & std::to_underlying(Ap33772OpMode::PdMod)) != 0;
+        if (is_legacy && !is_pd) {
+            ESP_LOGW(TAG, "Legacy non-PD 5V source detected (OPMODE=0x%02X). Skipping wait; will react if PD NEWPDO arrives.",
+                     *opmode);
+            return false;
+        }
+    }
+
+    // 1. Fast path: check if source capabilities are already loaded in AP33772S registers
+    if (_pd.readSourceCapabilities() && _pd.getNumPDO() > 0) {
+        _new_pdo_received.store(true);
+        ESP_LOGI(TAG, "Source capabilities already present (%d PDOs detected). Proceeding immediately (0 ms wait).",
+                 _pd.getNumPDO());
+        return true;
+    }
+
+    // 2. Event-driven wait for NEWPDO hardware interrupt from Core 0 safety task
+    ESP_LOGI(TAG, "Waiting for Source Capabilities via NEWPDO hardware interrupt (timeout %lu ms)...",
+             static_cast<unsigned long>(timeout_ms));
+    uint32_t notified_bits = 0;
+    const BaseType_t res = xTaskNotifyWait(
+        0,
+        std::to_underlying(RotoEvent::NewPdo),
+        &notified_bits,
+        pdMS_TO_TICKS(timeout_ms)
+    );
+
+    if (res == pdTRUE) {
+        if (hasFlag(notified_bits, RotoEvent::Fault) || hasFlag(notified_bits, RotoEvent::Shutdown)) {
+            return false;
+        }
+        if (hasFlag(notified_bits, RotoEvent::NewPdo)) {
+            if (_pd.readSourceCapabilities() && _pd.getNumPDO() > 0) {
+                ESP_LOGI(TAG, "Source capabilities received via NEWPDO interrupt! (%d PDOs detected).",
+                         _pd.getNumPDO());
+                return true;
+            }
+        }
+    }
+
+    // 3. Final register check in case interrupt fired during setup window
+    if (_pd.readSourceCapabilities() && _pd.getNumPDO() > 0) {
+        _new_pdo_received.store(true);
+        ESP_LOGI(TAG, "Source capabilities confirmed after wait (%d PDOs detected).", _pd.getNumPDO());
+        return true;
+    }
+
+    ESP_LOGE(TAG, "Timed out waiting for Source Capabilities from charger!");
+    return false;
+}
+
+bool RotoPDController::serviceStatusRegister()
+{
+    std::array<uint8_t, 1> status_buf{ 0 };
+    const std::array<uint8_t, 1> status_cmd{ CMD_STATUS };
+    if (!_wire.writeRead(AP33772S_ADDRESS, status_cmd, status_buf)) {
+        return false;
+    }
+    const uint8_t status = status_buf[0];
+
+    ESP_LOGD(TAG, "PD_INT serviced (INT GPIO%d=%d): STATUS = 0x%02X",
+             _config.int_gpio, gpio_get_level(_config.int_gpio), status);
+
+    // 1. Hardware Protection Flags (OCP, OVP, OTP always fatal; UVP fatal when VOUT is ON)
+    const bool hard_fault = (status & (OCP_MSK | OVP_MSK | OTP_MSK)) != 0;
+    const bool uvp_fault  = ((status & UVP_MSK) != 0) && _output_enabled.load();
+    if (hard_fault || uvp_fault) {
+        _fault_active.store(true);
+        (void)_pd.setOutput(0);
+        _output_enabled.store(false);
+
+        if (status & OCP_MSK) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Current Protection (OCP) tripped! VOUT turned OFF.");
+        if (status & OVP_MSK) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Voltage Protection (OVP) tripped! VOUT turned OFF.");
+        if (status & OTP_MSK) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Temperature Protection (OTP) tripped! VOUT turned OFF.");
+        if (uvp_fault)        ESP_LOGE(TAG, "HARDWARE FAULT: Under-Voltage Protection (UVP) tripped while VOUT ON! VOUT turned OFF.");
+
+        if (TaskHandle_t h = _app_task_handle.load(std::memory_order_acquire); h != nullptr) {
+            xTaskNotify(h, std::to_underlying(RotoEvent::Fault), eSetBits);
+        }
+    } else if (status & UVP_MSK) {
+        ESP_LOGW(TAG, "WARNING: Under-Voltage Protection (UVP) observed while VOUT is OFF.");
+    }
+
+    // 2. Negotiation Ready Flag: forward to App Task ONLY during active negotiation
+    if (status & READY_MSK) {
+        ESP_LOGD(TAG, "STATUS: Contract negotiation ready and voltage stable.");
+        _negotiation_ready.store(true);
+        if (_negotiation_in_progress.load()) {
+            if (TaskHandle_t h = _app_task_handle.load(std::memory_order_acquire); h != nullptr) {
+                xTaskNotify(h, std::to_underlying(RotoEvent::Ready), eSetBits);
+            }
+        }
+    }
+
+    // 3. New PDO Flag (Charger Attached / EPR Mode Entered / Re-advertised)
+    if (status & NEWPDO_MSK) {
+        ESP_LOGI(TAG, "STATUS: New Source Capabilities (PDOs) received from charger.");
+        _new_pdo_received.store(true);
+        if (TaskHandle_t h = _app_task_handle.load(std::memory_order_acquire); h != nullptr) {
+            xTaskNotify(h, std::to_underlying(RotoEvent::NewPdo), eSetBits);
+        }
+    }
+
+    return true;
+}
+
+void RotoPDController::safetyTaskLoop()
+{
+    ESP_LOGI(TAG, "Safety Task active on Core %d (Priority %d)",
+             xPortGetCoreID(), uxTaskPriorityGet(nullptr));
+
+    constexpr uint32_t kMaxConsecutiveIrqDrains = 8;
+    constexpr uint32_t kPpsKeepaliveMs          = 3'000;
+    constexpr uint32_t kI2cFailureBackoffMs     = 100;
+    TickType_t last_keepalive_tick = xTaskGetTickCount();
+    bool keepalive_armed = false;
+
+    while (_running.load(std::memory_order_acquire)) {
+        // 1. Drain active-HIGH PD_INT BEFORE sleeping so no pre-boot edge stays latched
+        bool i2c_ok = true;
+        for (uint32_t drain = 0; drain < kMaxConsecutiveIrqDrains && gpio_get_level(_config.int_gpio) == 1; ++drain) {
+            if (!serviceStatusRegister()) {
+                i2c_ok = false;
+                break;
+            }
+        }
+        if (!i2c_ok) {
+            vTaskDelay(pdMS_TO_TICKS(kI2cFailureBackoffMs));
+            continue;
+        }
+
+        // 2. Compute exact sleep duration; reset timer cleanly on inactive -> active edge
+        const bool avs = !_fault_active.load() && _avs_active.load();
+        const bool pps = !_fault_active.load() && !avs && _pd.isPPSActive();
+        const bool active_now = (avs || pps);
+        if (active_now && !keepalive_armed) {
+            last_keepalive_tick = xTaskGetTickCount();
+        }
+        keepalive_armed = active_now;
+
+        TickType_t wait_ticks = portMAX_DELAY;
+        if (keepalive_armed) {
+            const TickType_t interval = pdMS_TO_TICKS(avs ? _config.keepalive_ms : kPpsKeepaliveMs);
+            const TickType_t elapsed  = xTaskGetTickCount() - last_keepalive_tick;
+            wait_ticks = (elapsed >= interval) ? 0 : (interval - elapsed);
+        }
+
+        uint32_t events = 0;
+        (void)xTaskNotifyWait(0, UINT32_MAX, &events, wait_ticks);
+        if (!_running.load(std::memory_order_acquire) || hasFlag(events, SafetyEvent::Shutdown)) {
+            break;
+        }
+
+        // 3. Service any hardware interrupt immediately
+        if (hasFlag(events, SafetyEvent::IrqFired) || gpio_get_level(_config.int_gpio) == 1) {
+            if (!serviceStatusRegister()) {
+                vTaskDelay(pdMS_TO_TICKS(kI2cFailureBackoffMs));
+                continue;
+            }
+        }
+
+        // 4. Arm keep-alive timer cleanly without firing early on ScheduleChanged
+        const bool avs_after = !_fault_active.load() && _avs_active.load();
+        const bool pps_after = !_fault_active.load() && !avs_after && _pd.isPPSActive();
+        if ((avs_after || pps_after) && !keepalive_armed) {
+            last_keepalive_tick = xTaskGetTickCount();
+            keepalive_armed = true;
+            continue;
+        }
+
+        // 5. Transmit keep-alive once the interval elapses
+        if (avs_after || pps_after) {
+            const TickType_t now = xTaskGetTickCount();
+            const TickType_t interval = pdMS_TO_TICKS(avs_after ? _config.keepalive_ms : kPpsKeepaliveMs);
+            if ((now - last_keepalive_tick) >= interval) {
+                last_keepalive_tick = now;
+                (void)(avs_after ? _pd.refreshAVS() : _pd.refreshPPS());
+            }
+        }
+    }
+
+    xEventGroupSetBits(_exit_event_group, kSafetyExitedBit);
+    vTaskDelete(nullptr);
+}
+
+void RotoPDController::appTaskLoop()
+{
+    ESP_LOGI(TAG, "Application Task active on Core %d (Priority %d)",
+             xPortGetCoreID(), uxTaskPriorityGet(nullptr));
+
+    (void)esp_task_wdt_add(nullptr);
+
+    // Phase 1: Wait for USB-PD Source Capabilities (event-driven via NEWPDO interrupt)
+    ESP_LOGI(TAG, "=== Phase 1: Detecting USB-PD Source Capabilities ===");
+    constexpr uint32_t kSourceCapabilitiesWaitTimeoutMs = 1'500;
+    if (!waitForSourceCapabilities(kSourceCapabilitiesWaitTimeoutMs)) {
+        ESP_LOGW(TAG, "Initial USB-PD Source Capabilities unavailable; monitoring reactively for NEWPDO.");
+    }
+    (void)esp_task_wdt_reset();
+
+    // Phase 2: Voltage Negotiation (Target 24V, Min 9V)
+    bool negotiated = false;
+    if (_pd.getNumPDO() > 0 && !_fault_active.load()) {
+        _negotiation_in_progress.store(true);
+        negotiated = _negotiator.negotiate(_avs_active, _negotiation_ready, _fault_active, !_output_enabled.load());
+        _negotiation_in_progress.store(false);
+        notifySafetyScheduleChanged();
+    }
+
+    if (negotiated && !_fault_active.load()) {
+        (void)setOutput(true);
+    } else {
+        ESP_LOGW(TAG, "Negotiation incomplete or fault active. VOUT remains OFF.");
+    }
+
+    // Telemetry & reactive NEWPDO loop
+    constexpr uint32_t kMaxConsecutiveI2cFailures = 3;
+    constexpr uint32_t kAppWaitMask =
+        std::to_underlying(RotoEvent::NewPdo) |
+        std::to_underlying(RotoEvent::Fault) |
+        std::to_underlying(RotoEvent::Shutdown);
+    uint32_t consecutive_i2c_failures = 0;
+
+    while (_running.load(std::memory_order_acquire)) {
+        (void)esp_task_wdt_reset();
+
+        uint32_t events = 0;
+        const BaseType_t woken = xTaskNotifyWait(
+            0,
+            kAppWaitMask,
+            &events,
+            pdMS_TO_TICKS(_config.telemetry_ms)
+        );
+
+        if (!_running.load(std::memory_order_acquire) || hasFlag(events, RotoEvent::Shutdown)) {
+            break;
+        }
+
+        if (hasFlag(events, RotoEvent::Fault) || _fault_active.load()) {
+            ESP_LOGE(TAG, "[FAULT STATE] System in safe shutdown. Output is isolated.");
+            continue;
+        }
+
+        // Reactive NEWPDO handling (EPR Wave 2, multi-port reallocation, or slow powerbanks)
+        if (woken == pdTRUE && hasFlag(events, RotoEvent::NewPdo)) {
+            if (_pd.readSourceCapabilities()) {
+                const auto best = _negotiator.selectBestCandidate();
+                if (!best.has_value()) {
+                    ESP_LOGE(TAG, "Re-advertised capabilities no longer support >= 9.0V! Isolating VOUT.");
+                    (void)setOutput(false);
+                    _avs_active.store(false);
+                    _pd.clearActiveApdo();
+                    _negotiator.clearActiveContract();
+                    notifySafetyScheduleChanged();
+                    continue;
+                }
+
+                if (_negotiator.shouldRenegotiate(*best)) {
+                    ESP_LOGI(TAG, "NEWPDO triggered seamless contract update -> %.1fV @ %lu mA (PDO #%d)",
+                             static_cast<float>(best->target_voltage_mv) / 1000.0f,
+                             static_cast<unsigned long>(best->target_current_ma),
+                             best->entry.index);
+                    // Keep VOUT ON during valid in-envelope [9V, 24V] transitions per policy
+                    _negotiation_in_progress.store(true);
+                    const bool ok = _negotiator.negotiate(
+                        _avs_active,
+                        _negotiation_ready,
+                        _fault_active,
+                        !_output_enabled.load()
+                    );
+                    _negotiation_in_progress.store(false);
+                    notifySafetyScheduleChanged();
+
+                    if (ok && !_fault_active.load()) {
+                        if (!_output_enabled.load()) {
+                            (void)setOutput(true);
+                        }
+                    } else if (_output_enabled.load()) {
+                        ESP_LOGE(TAG, "Runtime re-negotiation failed! Isolating VOUT for safety.");
+                        (void)setOutput(false);
+                    }
+                }
+            }
+            continue;
+        }
+
+        const auto v_opt = _pd.tryReadVoltage();
+        if (!v_opt.has_value()) {
+            ++consecutive_i2c_failures;
+            if (consecutive_i2c_failures < kMaxConsecutiveI2cFailures) {
+                ESP_LOGW(TAG, "I2C read transient failure (%lu/%lu) from AP33772S (0x%02X). Retrying next cycle...",
+                         static_cast<unsigned long>(consecutive_i2c_failures),
+                         static_cast<unsigned long>(kMaxConsecutiveI2cFailures),
+                         AP33772S_ADDRESS);
+                continue;
+            }
+            ESP_LOGE(TAG, "I2C BUS LOST [Core 1]: %lu consecutive voltage read failures from AP33772S (0x%02X)! Isolating VOUT.",
+                     static_cast<unsigned long>(consecutive_i2c_failures),
+                     AP33772S_ADDRESS);
+            if (_output_enabled.load()) {
+                (void)setOutput(false);
+            }
+            _fault_active.store(true);
+            continue;
+        }
+        consecutive_i2c_failures = 0;
+
+        const uint32_t v_mv = *v_opt;
+        const auto i_opt    = _pd.tryReadCurrent();
+        const auto t_opt    = _pd.tryReadTemp();
+        const uint32_t i_ma = i_opt.value_or(_current_ma.load());
+        const int temp_c    = t_opt.value_or(_temperature_c.load());
+        const float power_w = (static_cast<float>(v_mv) * static_cast<float>(i_ma)) / 1'000'000.0f;
+
+        if (_output_enabled.load()) {
+            if (v_mv < ROTOPD_VBUS_UVP_CUTOFF_MV || v_mv > ROTOPD_VBUS_OVP_CUTOFF_MV) {
+                ESP_LOGE(TAG, "EMERGENCY SHUTDOWN [Core 1]: VBUS out of bounds (%lu mV)! Safe window [%lu mV, %lu mV]. Isolating VOUT!",
+                         static_cast<unsigned long>(v_mv),
+                         static_cast<unsigned long>(ROTOPD_VBUS_UVP_CUTOFF_MV),
+                         static_cast<unsigned long>(ROTOPD_VBUS_OVP_CUTOFF_MV));
+                (void)setOutput(false);
+                _fault_active.store(true);
+                continue;
+            }
+        }
+
+        _vbus_mv.store(v_mv);
+        _current_ma.store(i_ma);
+        _temperature_c.store(temp_c);
+
+        ESP_LOGI(TAG, "Telemetry: VBUS = %5.2f V | Load = %5.2f A | Power = %6.2f W | Temp = %2d C | Switch = %s",
+                 static_cast<float>(v_mv) / 1000.0f,
+                 static_cast<float>(i_ma) / 1000.0f,
+                 power_w,
+                 temp_c,
+                 _output_enabled.load() ? "ON" : "OFF");
+
+        TelemetryCallback cb_copy;
+        {
+            std::lock_guard<std::mutex> lock(_cb_mutex);
+            cb_copy = _telemetry_cb;
+        }
+        if (cb_copy) {
+            const RotoPDTelemetry t = getTelemetry();
+            cb_copy(t);
+        }
+    }
+
+    (void)esp_task_wdt_delete(nullptr);
+    xEventGroupSetBits(_exit_event_group, kAppExitedBit);
+    vTaskDelete(nullptr);
+}
