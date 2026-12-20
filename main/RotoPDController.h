@@ -133,6 +133,7 @@ private:
     std::atomic<bool> _shutdown_requested{false};
     std::atomic<bool> _fault_active{false};
     std::atomic<bool> _isolation_pending{false};
+    std::atomic<bool> _enable_retry_pending{false};
     std::atomic<bool> _negotiation_ready{false};
     std::atomic<bool> _negotiation_in_progress{false};
     std::atomic<bool> _new_pdo_received{false};

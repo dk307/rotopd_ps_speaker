@@ -1,6 +1,7 @@
 #include "RotoPDController.h"
 #include "esp_log.h"
 #include "esp_task_wdt.h"
+#include <algorithm>
 #include <array>
 #include <utility>
 
@@ -22,6 +23,11 @@ RotoPDController::RotoPDController(TwoWire &wire, const RotoPDConfig &config)
       _pd(wire),
       _negotiator(_pd, config.negotiation)
 {
+    constexpr uint32_t kMinAvsKeepaliveMs = 250;
+    constexpr uint32_t kMaxAvsKeepaliveMs = 450;
+    constexpr uint32_t kMinTelemetryMs    = 100;
+    _config.keepalive_ms = std::clamp(_config.keepalive_ms, kMinAvsKeepaliveMs, kMaxAvsKeepaliveMs);
+    _config.telemetry_ms = std::max(_config.telemetry_ms, kMinTelemetryMs);
     _exit_event_group = xEventGroupCreateStatic(&_exit_event_group_buf);
 }
 
@@ -194,19 +200,24 @@ esp_err_t RotoPDController::begin()
         return ESP_FAIL;
     }
 
-    // Calibrate silicon OVP (+1440 mV -> 25.44V at 24V) & OTP (85 C) before enabling protections
+    // Calibrate silicon UVP (80%), OVP (+1440 mV -> 25.44V at 24V) & OTP (85 C) before enabling protections
+    constexpr uint32_t kCalibratedUvpPercent  = 80;
     constexpr uint32_t kCalibratedOvpOffsetMv = 1'440;
     constexpr uint32_t kSafeOtpCeilingC       = 85;
-    if (!_pd.setOVPTHR(kCalibratedOvpOffsetMv) || !_pd.setOTPTHR(kSafeOtpCeilingC)) {
-        ESP_LOGE(TAG, "Failed to program silicon OVPTHR/OTPTHR thresholds!");
+    if (!_pd.setUVPTHR(kCalibratedUvpPercent) ||
+        !_pd.setOVPTHR(kCalibratedOvpOffsetMv) ||
+        !_pd.setOTPTHR(kSafeOtpCeilingC)) {
+        ESP_LOGE(TAG, "Failed to program silicon UVPTHR/OVPTHR/OTPTHR thresholds!");
         return ESP_FAIL;
     }
+    const auto uvp_rb = _pd.tryReadUVPTHR();
     const auto ovp_rb = _pd.tryReadOVPTHR();
     const auto otp_rb = _pd.tryReadOTPTHR();
-    if (!ovp_rb.has_value() || *ovp_rb != static_cast<int>(kCalibratedOvpOffsetMv) ||
+    if (!uvp_rb.has_value() || *uvp_rb != static_cast<int>(kCalibratedUvpPercent) ||
+        !ovp_rb.has_value() || *ovp_rb != static_cast<int>(kCalibratedOvpOffsetMv) ||
         !otp_rb.has_value() || *otp_rb != static_cast<int>(kSafeOtpCeilingC)) {
-        ESP_LOGE(TAG, "Threshold readback verification failed (OVPTHR=%d mV, OTPTHR=%d C)!",
-                 ovp_rb.value_or(-1), otp_rb.value_or(-1));
+        ESP_LOGE(TAG, "Threshold readback verification failed (UVPTHR=%d%%, OVPTHR=%d mV, OTPTHR=%d C)!",
+                 uvp_rb.value_or(-1), ovp_rb.value_or(-1), otp_rb.value_or(-1));
         return ESP_FAIL;
     }
 
@@ -247,13 +258,14 @@ esp_err_t RotoPDController::begin()
              static_cast<float>(_config.negotiation.min_voltage_mv) / 1000.0f,
              static_cast<float>(ROTOPD_VBUS_UVP_CUTOFF_MV) / 1000.0f,
              static_cast<unsigned long>(_config.negotiation.max_power_w));
-    ESP_LOGI(TAG, " Silicon Locked: VOUT=OFF, VSELMIN=%lu mV, OVPTHR=+1440mV, OTPTHR=85C, MASK=0x%02X, CONFIG=0x%02X",
+    ESP_LOGI(TAG, " Silicon Locked: VOUT=OFF, VSELMIN=%lu mV, UVPTHR=80%%, OVPTHR=+1440mV, OTPTHR=85C, MASK=0x%02X, CONFIG=0x%02X",
              static_cast<unsigned long>(*vselmin_rb), *mask_rb, *cfg_rb);
     ESP_LOGI(TAG, "==================================================");
 
     xEventGroupClearBits(_exit_event_group, kSafetyExitedBit | kAppExitedBit);
     _shutdown_requested.store(false);
     _isolation_pending.store(false);
+    _enable_retry_pending.store(false);
     _running.store(true);
 
     // 1. Launch Core 0 Safety Task BEFORE enabling GPIO ISR so handles are valid
@@ -377,10 +389,12 @@ bool RotoPDController::isolateOutput()
 
 void RotoPDController::latchFaultAndIsolate()
 {
+    // Publish fault atomically BEFORE acquiring _output_state_mutex so readers observe it immediately
+    _fault_active.store(true);
+    _avs_active.store(false);
+    _enable_retry_pending.store(false);
     {
         std::lock_guard<std::mutex> lock(_output_state_mutex);
-        _fault_active.store(true);
-        _avs_active.store(false);
         _pd.clearActiveApdo();
         if (_pd.setOutput(0)) {
             _output_enabled.store(false);
@@ -490,10 +504,12 @@ bool RotoPDController::setOutput(const bool enable)
             return false;
         }
 
+        _enable_retry_pending.store(false);
         notifySafetyScheduleChanged();
         ESP_LOGI(TAG, ">>> VOUT IS NOW ENERGIZED (%lu mV)! <<<", static_cast<unsigned long>(v_after));
         return true;
     } else {
+        _enable_retry_pending.store(false);
         const bool ok = isolateOutput();
         if (ok) {
             ESP_LOGI(TAG, "VOUT power switch turned OFF (isolated).");
@@ -593,20 +609,21 @@ bool RotoPDController::serviceStatusRegister()
              _config.int_gpio, gpio_get_level(_config.int_gpio), status);
 
     // 1. Hardware Protection Flags (OCP, OVP, OTP always fatal; UVP fatal when VOUT is ON)
-    const bool hard_fault = (status & (OCP_MSK | OVP_MSK | OTP_MSK)) != 0;
-    const bool uvp_fault  = ((status & UVP_MSK) != 0) && _output_enabled.load();
+    constexpr uint32_t kHardFaultMask = std::to_underlying(Ap33772Mask::Ocp | Ap33772Mask::Ovp | Ap33772Mask::Otp);
+    const bool hard_fault = (status & kHardFaultMask) != 0;
+    const bool uvp_fault  = hasFlag(status, Ap33772Mask::Uvp) && _output_enabled.load();
     if (hard_fault || uvp_fault) {
-        if (status & OCP_MSK) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Current Protection (OCP) tripped! VOUT turned OFF.");
-        if (status & OVP_MSK) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Voltage Protection (OVP) tripped! VOUT turned OFF.");
-        if (status & OTP_MSK) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Temperature Protection (OTP) tripped! VOUT turned OFF.");
-        if (uvp_fault)        ESP_LOGE(TAG, "HARDWARE FAULT: Under-Voltage Protection (UVP) tripped while VOUT ON! VOUT turned OFF.");
+        if (hasFlag(status, Ap33772Mask::Ocp)) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Current Protection (OCP) tripped! VOUT turned OFF.");
+        if (hasFlag(status, Ap33772Mask::Ovp)) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Voltage Protection (OVP) tripped! VOUT turned OFF.");
+        if (hasFlag(status, Ap33772Mask::Otp)) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Temperature Protection (OTP) tripped! VOUT turned OFF.");
+        if (uvp_fault)                         ESP_LOGE(TAG, "HARDWARE FAULT: Under-Voltage Protection (UVP) tripped while VOUT ON! VOUT turned OFF.");
         latchFaultAndIsolate();
-    } else if (status & UVP_MSK) {
+    } else if (hasFlag(status, Ap33772Mask::Uvp)) {
         ESP_LOGW(TAG, "WARNING: Under-Voltage Protection (UVP) observed while VOUT is OFF.");
     }
 
     // 2. Negotiation Ready Flag: forward to App Task ONLY during active negotiation
-    if (status & READY_MSK) {
+    if (hasFlag(status, Ap33772Mask::Ready)) {
         ESP_LOGD(TAG, "STATUS: Contract negotiation ready and voltage stable.");
         _negotiation_ready.store(true);
         if (_negotiation_in_progress.load()) {
@@ -617,7 +634,7 @@ bool RotoPDController::serviceStatusRegister()
     }
 
     // 3. New PDO Flag (Charger Attached / EPR Mode Entered / Re-advertised)
-    if (status & NEWPDO_MSK) {
+    if (hasFlag(status, Ap33772Mask::NewPdo)) {
         ESP_LOGI(TAG, "STATUS: New Source Capabilities (PDOs) received from charger.");
         _new_pdo_received.store(true);
         if (TaskHandle_t h = _app_task_handle.load(std::memory_order_acquire); h != nullptr) {
@@ -766,19 +783,28 @@ void RotoPDController::appTaskLoop()
     }
 
     if (negotiated && !_fault_active.load()) {
-        (void)setOutput(true);
+        if (!setOutput(true) && !_fault_active.load() && _negotiator.getActiveContract().valid) {
+            ESP_LOGW(TAG, "Initial VOUT enable failed transiently; scheduling bounded retry.");
+            _enable_retry_pending.store(true);
+        }
     } else {
         ESP_LOGW(TAG, "Negotiation incomplete or fault active. VOUT remains OFF.");
     }
 
     // Telemetry & reactive NEWPDO loop
     constexpr uint32_t kMaxConsecutiveI2cFailures = 3;
+    constexpr uint32_t kMaxEnableRetries         = 3;
+    constexpr uint32_t kMaxBootNegoRetries       = 3;
     constexpr uint32_t kAppWaitMask =
         std::to_underlying(RotoEvent::NewPdo) |
         std::to_underlying(RotoEvent::Fault) |
         std::to_underlying(RotoEvent::Shutdown) |
         std::to_underlying(RotoEvent::Ready); // Consume any latched Ready to prevent busy-spin
     uint32_t consecutive_i2c_failures = 0;
+    uint32_t enable_retry_count       = 0;
+    uint32_t boot_nego_retries        = 0;
+    uint32_t boot_nego_cooldown       = 1; // telemetry cycles until next retry (1, 2, 4)
+    uint32_t boot_nego_backoff        = 1;
 
     while (_running.load(std::memory_order_acquire)) {
         (void)esp_task_wdt_reset();
@@ -795,16 +821,18 @@ void RotoPDController::appTaskLoop()
             break;
         }
 
-        if (hasFlag(events, RotoEvent::Fault) || _fault_active.load()) {
-            if (_isolation_pending.load()) {
-                if (isolateOutput()) {
-                    ESP_LOGI(TAG, "[FAULT STATE] Deferred VOUT isolation succeeded.");
-                } else {
-                    ESP_LOGE(TAG, "[FAULT STATE] VOUT isolation still pending (I2C OFF command failed); will retry.");
-                }
+        // Retry any pending VOUT isolation even when _fault_active is false (e.g. manual setOutput(false) NACK)
+        if (_isolation_pending.load()) {
+            if (isolateOutput()) {
+                ESP_LOGI(TAG, "Deferred VOUT isolation succeeded.");
             } else {
-                ESP_LOGE(TAG, "[FAULT STATE] System in safe shutdown. Output is isolated.");
+                ESP_LOGE(TAG, "VOUT isolation still pending (I2C OFF command failed); will retry.");
+                continue;
             }
+        }
+
+        if (hasFlag(events, RotoEvent::Fault) || _fault_active.load()) {
+            ESP_LOGE(TAG, "[FAULT STATE] System in safe shutdown. Output is isolated.");
             continue;
         }
 
@@ -856,8 +884,12 @@ void RotoPDController::appTaskLoop()
                     notifySafetyScheduleChanged();
 
                     if (ok && !_fault_active.load()) {
+                        boot_nego_retries = 0;
                         if (!_output_enabled.load()) {
-                            (void)setOutput(true);
+                            if (!setOutput(true) && !_fault_active.load() && _negotiator.getActiveContract().valid) {
+                                _enable_retry_pending.store(true);
+                                enable_retry_count = 0;
+                            }
                         }
                     } else if (_output_enabled.load()) {
                         ESP_LOGE(TAG, "Runtime re-negotiation failed! Isolating VOUT for safety.");
@@ -868,6 +900,55 @@ void RotoPDController::appTaskLoop()
                 }
             }
             continue;
+        }
+
+        // Bounded backoff retry if initial negotiation failed transiently on a static wall charger
+        if (_pd.getNumPDO() > 0 && !_negotiator.getActiveContract().valid &&
+            !_output_enabled.load() && boot_nego_retries < kMaxBootNegoRetries) {
+            if (--boot_nego_cooldown == 0) {
+                ++boot_nego_retries;
+                ESP_LOGI(TAG, "Retrying initial USB-PD negotiation (attempt %lu/%lu)...",
+                         static_cast<unsigned long>(boot_nego_retries),
+                         static_cast<unsigned long>(kMaxBootNegoRetries));
+                _negotiation_in_progress.store(true);
+                const bool ok = _negotiator.negotiate(
+                    _avs_active,
+                    _negotiation_ready,
+                    _fault_active,
+                    true,
+                    true,
+                    &_shutdown_requested
+                );
+                _negotiation_in_progress.store(false);
+                notifySafetyScheduleChanged();
+                if (ok && !_fault_active.load()) {
+                    if (!setOutput(true) && !_fault_active.load() && _negotiator.getActiveContract().valid) {
+                        _enable_retry_pending.store(true);
+                        enable_retry_count = 0;
+                    }
+                } else {
+                    boot_nego_backoff *= 2u;
+                    boot_nego_cooldown = boot_nego_backoff;
+                }
+                continue;
+            }
+        }
+
+        // Bounded retry for transient pre-enable I2C read failure under a valid contract
+        if (_enable_retry_pending.load() && !_output_enabled.load() && _negotiator.getActiveContract().valid) {
+            if (enable_retry_count < kMaxEnableRetries) {
+                ++enable_retry_count;
+                ESP_LOGI(TAG, "Retrying VOUT enable (attempt %lu/%lu)...",
+                         static_cast<unsigned long>(enable_retry_count),
+                         static_cast<unsigned long>(kMaxEnableRetries));
+                if (setOutput(true)) {
+                    enable_retry_count = 0;
+                }
+            } else {
+                ESP_LOGE(TAG, "VOUT enable retry limit (%lu) exhausted; leaving output OFF.",
+                         static_cast<unsigned long>(kMaxEnableRetries));
+                _enable_retry_pending.store(false);
+            }
         }
 
         const auto v_opt = _pd.tryReadVoltage();

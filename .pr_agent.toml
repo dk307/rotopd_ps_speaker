@@ -26,6 +26,15 @@ Evaluate every file, hunk, and line against the repository invariants in AGENTS.
 5. Modern C++23 Rules (AGENTS.md Section 4): Zero #define macros, no magic numbers (localized constexpr), std::optional over out-parameters, std::array / std::span over raw C arrays/buffers, enum class with std::to_underlying, const/noexcept/[[nodiscard]] correctness, and digit separators.
 6. Hardware & Platform Hygiene: Preserve SYSTEM_WIFI_CLK_I2C_CLK_EN (BIT 5) and RNG (BIT 15) in EspRadio::disableAll(), reverse shutdown order (clock gate -> reset -> isolate -> power-down), and keep J4 8-pin / GPIO 10-11-12 documentation consistent.
 
+Verified hardware & ESP-IDF v6.1 facts (DO NOT report these as bugs):
+- On the CentyLab RotoPD Rev V1.0 schematic, U5 (AP33772S) pin 22 (VOUT) is DOWNSTREAM of the U4/U6 (AON7262E) load MOSFETs. While VOUT is forced OFF (CMD_SYSTEM = 0x11), CMD_VOLTAGE reads 0-480 mV. Requiring VOLTAGE >= 8'300 mV before closing U4/U6 permanently deadlocks setOutput(true).
+- In ESP-IDF v6.1, i2c_master_bus_reset() (components/esp_driver_i2c/i2c_master.c:1251-1259) only resets the HW FSM and sets status = I2C_STATUS_IDLE; it does NOT free or invalidate i2c_master_dev_handle_t handles. Clearing _dev_handles leaks memory.
+- In USB-PD 3.1, tSinkEPRKeepAlive starts AFTER PS_RDY, never during tPSTransition. Keep-alives must stay gated off while _negotiation_in_progress is true.
+- TwoWire::transmitWithRecovery() intentionally runs recoverBusLocked() on timeout even when allow_retry = false so the next read does not hit a wedged bus, while never replaying clear-on-read CMD_STATUS.
+- AP33772S register format encodes VOLTAGE_MAX as 8-bit 100 mV LSB (SPR) / 200 mV LSB (EPR) for all PDOs including Fixed PDOs (verified live on hardware).
+- This GitHub repository uses SHA-256 object format, so build.yml intentionally uses git init --object-format=sha256.
+- CONFIG_BOOTLOADER_SKIP_VALIDATE_ON_POWER_ON=y is an intentional cold-boot lockout speed trade-off.
+
 Prioritize real hardware safety, concurrency, protocol, and correctness bugs over subjective style nitpicks.
 Include a dedicated "How Code Can Be Simplified" evaluation identifying duplicated logic to unify, over-engineered abstractions to flatten, and unnecessary code to remove while preserving safety invariants.
 """

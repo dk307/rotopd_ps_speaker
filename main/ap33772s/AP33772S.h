@@ -74,16 +74,6 @@ enum class Ap33772Mask : uint8_t {
     return static_cast<Ap33772Mask>(~std::to_underlying(a));
 }
 
-// Backward compatibility constants
-inline constexpr uint8_t STARTED_MSK = 1 << 0;
-inline constexpr uint8_t READY_MSK   = 1 << 1;
-inline constexpr uint8_t NEWPDO_MSK  = 1 << 2;
-inline constexpr uint8_t UVP_MSK     = 1 << 3;
-inline constexpr uint8_t OVP_MSK     = 1 << 4;
-inline constexpr uint8_t OCP_MSK     = 1 << 5;
-inline constexpr uint8_t OTP_MSK     = 1 << 6;
-using AP33772_MASK = Ap33772Mask;
-
 enum class Ap33772Config : uint8_t {
     UvpEn = 1 << 3,     // 0000 1000
     OvpEn = 1 << 4,     // 0001 0000
@@ -101,13 +91,6 @@ enum class Ap33772Config : uint8_t {
 [[nodiscard]] constexpr Ap33772Config operator~(const Ap33772Config a) noexcept {
     return static_cast<Ap33772Config>(~std::to_underlying(a));
 }
-
-inline constexpr uint8_t UVP_EN = 1 << 3;
-inline constexpr uint8_t OVP_EN = 1 << 4;
-inline constexpr uint8_t OCP_EN = 1 << 5;
-inline constexpr uint8_t OTP_EN = 1 << 6;
-inline constexpr uint8_t DR_EN  = 1 << 7;
-using AP33772_CONFIG = Ap33772Config;
 
 enum class Ap33772OpMode : uint8_t {
     LgcyMod = 1 << 0,
@@ -181,18 +164,11 @@ public:
 
     // Mask / Config / PDConfig methods
     [[nodiscard]] bool setMask(Ap33772Mask flag);
-    [[nodiscard]] bool setMask(uint8_t flag) { return setMask(static_cast<Ap33772Mask>(flag)); }
     [[nodiscard]] bool clearMask(Ap33772Mask flag);
-    [[nodiscard]] bool clearMask(uint8_t flag) { return clearMask(static_cast<Ap33772Mask>(flag)); }
-
     [[nodiscard]] bool setConfig(Ap33772Config flag);
-    [[nodiscard]] bool setConfig(uint8_t flag) { return setConfig(static_cast<Ap33772Config>(flag)); }
     [[nodiscard]] bool clearConfig(Ap33772Config flag);
-    [[nodiscard]] bool clearConfig(uint8_t flag) { return clearConfig(static_cast<Ap33772Config>(flag)); }
-
     [[nodiscard]] bool setPdConfig(Ap33772PdConfig flag);
 
-    [[nodiscard]] uint8_t readMask();
     [[nodiscard]] std::optional<uint8_t> tryReadMask();
     [[nodiscard]] std::optional<uint8_t> tryReadConfig();
     [[nodiscard]] std::optional<uint8_t> tryReadPdConfig();
@@ -203,33 +179,22 @@ public:
     [[nodiscard]] std::optional<int> tryReadTemp();
     [[nodiscard]] std::optional<uint32_t> tryReadVoltage();
     [[nodiscard]] std::optional<uint32_t> tryReadCurrent();
-    [[nodiscard]] int readTemp();
-    [[nodiscard]] int readVoltage();
-    [[nodiscard]] int readCurrent();
 
     // Voltage & Threshold queries / mutators
     [[nodiscard]] std::optional<uint32_t> tryReadVREQ();
     [[nodiscard]] std::optional<uint32_t> tryReadIREQ();
     [[nodiscard]] std::optional<uint32_t> tryReadVSELMIN();
-    [[nodiscard]] int readVREQ();
-    [[nodiscard]] int readIREQ();
-    [[nodiscard]] int readVSELMIN();
     [[nodiscard]] bool setVSELMIN(uint32_t voltage_mv);
 
     [[nodiscard]] std::optional<int> tryReadUVPTHR();
-    [[nodiscard]] int readUVPTHR();
     [[nodiscard]] bool setUVPTHR(uint32_t percent);
     [[nodiscard]] std::optional<int> tryReadOVPTHR();
-    [[nodiscard]] int readOVPTHR();
     [[nodiscard]] bool setOVPTHR(uint32_t offset_mv);
     [[nodiscard]] std::optional<int> tryReadOCPTHR();
-    [[nodiscard]] int readOCPTHR();
     [[nodiscard]] bool setOCPTHR(uint32_t current_ma);
     [[nodiscard]] std::optional<int> tryReadOTPTHR();
-    [[nodiscard]] int readOTPTHR();
     [[nodiscard]] bool setOTPTHR(uint32_t temp_c);
     [[nodiscard]] std::optional<int> tryReadDRTHR();
-    [[nodiscard]] int readDRTHR();
     [[nodiscard]] bool setDRTHR(uint32_t temp_c);
 
     // High-level profile evaluation
@@ -239,11 +204,8 @@ public:
 
     // Modern C++23 std::optional accessor
     [[nodiscard]] std::optional<PDO_Entry> getPDOEntry(int index) const noexcept;
-    // Compatibility pass-by-reference overload
-    bool getPDOEntry(int index, PDO_Entry &entry) const noexcept;
 
     [[nodiscard]] std::optional<uint8_t> tryReadMsgResult();
-    [[nodiscard]] uint8_t readMsgResult();
     [[nodiscard]] bool refreshAVS();
     [[nodiscard]] bool refreshPPS();
     void clearActiveApdo() noexcept;
@@ -251,14 +213,24 @@ public:
     [[nodiscard]] bool isAVSActive() const noexcept { return _active_avs_rdo.load() != 0; }
 
     /**
+     * @brief Map requested current (mA) to the AP33772S 4-bit CURRENT_SEL bin index (0..15), or -1 if > 5.0 A.
+     */
+    [[nodiscard]] static constexpr int currentBinFromMa(const uint32_t current_ma) noexcept {
+        if (current_ma > 5'000u) return -1;
+        if (current_ma < 1'250u) return 0;
+        if (current_ma == 5'000u) return 15;
+        if (current_ma >= 4'500u) return 14; // Bin 14 covers 4.50A - 4.99A (500 mA step)
+        return static_cast<int>(std::clamp<uint32_t>(((current_ma - 1'250u) / 250u) + 1u, 1u, 13u));
+    }
+
+    /**
      * @brief Quantize requested current (mA) to the exact AP33772S 4-bit CURRENT_SEL bin value (mA).
      */
     [[nodiscard]] static constexpr uint32_t quantizeCurrentMa(const uint32_t current_ma) noexcept {
-        if (current_ma < 1'250u) return 1'000u;
-        if (current_ma >= 5'000u) return 5'000u;
-        if (current_ma >= 4'500u) return 4'500u;
-        const uint32_t bin = ((current_ma - 1'250u) / 250u) + 1u;
-        return 1'250u + (bin - 1u) * 250u;
+        const int bin = currentBinFromMa(current_ma);
+        if (bin < 0 || bin >= 15) return 5'000u;
+        if (bin == 0) return 1'000u;
+        return 1'250u + static_cast<uint32_t>(bin - 1) * 250u;
     }
 
     /**
@@ -285,6 +257,7 @@ private:
     [[nodiscard]] std::optional<uint16_t> tryReadU16(uint8_t cmdAddr);
     [[nodiscard]] bool modifyRegisterBits(uint8_t cmdAddr, uint8_t set_mask, uint8_t clear_mask);
     [[nodiscard]] bool sendPdoRequest(int pdoIndex, uint32_t target_voltage_mv, uint32_t max_current_ma, uint32_t v_step_mv);
+    [[nodiscard]] bool refreshApdo(const std::atomic<uint32_t> &rdo, uint8_t min_index, uint8_t max_index, uint32_t v_step_mv);
 
     TwoWire *_i2cPort = &Wire;
 

@@ -2,67 +2,11 @@
 
 #include <cstdint>
 #include <cstddef>
-#include <cstdio>
 #include <array>
 #include <span>
-#include <string_view>
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "freertos/semphr.h"
-#include "esp_timer.h"
 #include "driver/i2c_master.h"
-
-// Modern C++ type alias for Arduino compatibility
-using byte = uint8_t;
-
-inline void delay(const uint32_t ms) noexcept {
-    vTaskDelay(pdMS_TO_TICKS(ms));
-}
-
-[[nodiscard]] inline uint32_t millis() noexcept {
-    return static_cast<uint32_t>(esp_timer_get_time() / 1'000ULL);
-}
-
-// Minimal modern Arduino Serial emulator for library debug logs
-class HardwareSerial {
-public:
-    void print(const std::string_view s) { std::printf("%.*s", static_cast<int>(s.size()), s.data()); }
-    void print(const int val) { std::printf("%d", val); }
-    void print(const unsigned int val) { std::printf("%u", val); }
-    void print(const long val) { std::printf("%ld", val); }
-    void print(const unsigned long val) { std::printf("%lu", val); }
-    void print(const float val, const int prec = 2) { std::printf("%.*f", prec, val); }
-    void println(const std::string_view s) { std::printf("%.*s\n", static_cast<int>(s.size()), s.data()); }
-    void println(const int val) { std::printf("%d\n", val); }
-    void println(const unsigned int val) { std::printf("%u\n", val); }
-    void println(const long val) { std::printf("%ld\n", val); }
-    void println(const unsigned long val) { std::printf("%lu\n", val); }
-    void println(const float val, const int prec = 2) { std::printf("%.*f\n", prec, val); }
-    void println() { std::printf("\n"); }
-
-    size_t write(const char c) { std::putchar(c); return 1; }
-    size_t write(const uint8_t c) { std::putchar(static_cast<char>(c)); return 1; }
-    size_t write(const uint8_t *buffer, const size_t size) {
-        if (!buffer) return 0;
-        for (size_t i = 0; i < size; ++i) {
-            std::putchar(static_cast<char>(buffer[i]));
-        }
-        return size;
-    }
-    size_t write(const std::span<const uint8_t> buffer) {
-        for (const uint8_t b : buffer) {
-            std::putchar(static_cast<char>(b));
-        }
-        return buffer.size();
-    }
-
-    template<typename... Args>
-    void printf(const char *fmt, Args&&... args) {
-        std::printf(fmt, args...);
-    }
-};
-
-extern HardwareSerial Serial;
 
 // TwoWire implementation backed by ESP-IDF v6.1 driver/i2c_master.h
 class TwoWire {

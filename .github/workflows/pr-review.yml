@@ -2,7 +2,7 @@ name: PR-Agent AI PR Review
 
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review, synchronize]
+    types: [opened, reopened, ready_for_review]
   issue_comment:
     types: [created]
 
@@ -35,12 +35,6 @@ jobs:
           - name: "Primary"
             model: "openrouter/@preset/code-review"
             optional: false
-          - name: "Alt-1"
-            model: "openrouter/@preset/code-review-alt-1"
-            optional: false
-          - name: "Free"
-            model: "openrouter/@preset/code-review-free"
-            optional: true
     steps:
       - name: Verify OpenRouter API Key
         env:

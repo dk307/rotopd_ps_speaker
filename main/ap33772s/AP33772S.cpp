@@ -244,16 +244,8 @@ bool AP33772S::setNTC(const uint16_t tr25, const uint16_t tr50, const uint16_t t
 {
     constexpr uint32_t kNtcWriteDelayUs = 5'000;
 
-    const auto read_u16 = [this](const uint8_t reg) -> std::optional<uint16_t> {
-        std::array<uint8_t, 2> raw{};
-        if (!i2c_read(AP33772S_ADDRESS, reg, raw)) {
-            return std::nullopt;
-        }
-        return static_cast<uint16_t>(raw[0]) | (static_cast<uint16_t>(raw[1]) << 8);
-    };
-
     const auto write_if_needed = [&](const uint8_t reg, const uint16_t target, const bool wait_after) -> bool {
-        if (const auto cur = read_u16(reg); cur.has_value() && *cur == target) {
+        if (const auto cur = tryReadU16(reg); cur.has_value() && *cur == target) {
             return true;
         }
         const std::array<uint8_t, 2> payload{
@@ -281,19 +273,9 @@ std::optional<int> AP33772S::tryReadTemp()
     return tryReadU8(CMD_TEMP).transform([](const uint8_t v) { return static_cast<int>(v); });
 }
 
-int AP33772S::readTemp()
-{
-    return tryReadTemp().value_or(0);
-}
-
 std::optional<uint32_t> AP33772S::tryReadVoltage()
 {
     return tryReadU16(CMD_VOLTAGE).transform([](const uint16_t v) { return static_cast<uint32_t>(v) * 80u; });
-}
-
-int AP33772S::readVoltage()
-{
-    return static_cast<int>(tryReadVoltage().value_or(0));
 }
 
 std::optional<uint32_t> AP33772S::tryReadCurrent()
@@ -301,19 +283,9 @@ std::optional<uint32_t> AP33772S::tryReadCurrent()
     return tryReadU8(CMD_CURRENT).transform([](const uint8_t v) { return static_cast<uint32_t>(v) * 24u; });
 }
 
-int AP33772S::readCurrent()
-{
-    return static_cast<int>(tryReadCurrent().value_or(0));
-}
-
 std::optional<uint32_t> AP33772S::tryReadVREQ()
 {
     return tryReadU16(CMD_VREQ).transform([](const uint16_t v) { return static_cast<uint32_t>(v) * 50u; });
-}
-
-int AP33772S::readVREQ()
-{
-    return static_cast<int>(tryReadVREQ().value_or(0));
 }
 
 std::optional<uint32_t> AP33772S::tryReadIREQ()
@@ -321,19 +293,9 @@ std::optional<uint32_t> AP33772S::tryReadIREQ()
     return tryReadU16(CMD_IREQ).transform([](const uint16_t v) { return static_cast<uint32_t>(v) * 10u; });
 }
 
-int AP33772S::readIREQ()
-{
-    return static_cast<int>(tryReadIREQ().value_or(0));
-}
-
 std::optional<uint32_t> AP33772S::tryReadVSELMIN()
 {
     return tryReadU8(CMD_VSELMIN).transform([](const uint8_t v) { return static_cast<uint32_t>(v) * 200u; });
-}
-
-int AP33772S::readVSELMIN()
-{
-    return static_cast<int>(tryReadVSELMIN().value_or(0));
 }
 
 bool AP33772S::setVSELMIN(const uint32_t voltage_mv)
@@ -357,11 +319,6 @@ std::optional<int> AP33772S::tryReadUVPTHR()
     });
 }
 
-int AP33772S::readUVPTHR()
-{
-    return tryReadUVPTHR().value_or(-1);
-}
-
 bool AP33772S::setUVPTHR(const uint32_t percent)
 {
     uint8_t code = 0;
@@ -380,11 +337,6 @@ std::optional<int> AP33772S::tryReadOVPTHR()
     return tryReadU8(CMD_OVPTHR).transform([](const uint8_t v) { return static_cast<int>(v) * 80; });
 }
 
-int AP33772S::readOVPTHR()
-{
-    return tryReadOVPTHR().value_or(0);
-}
-
 bool AP33772S::setOVPTHR(const uint32_t offset_mv)
 {
     // OVPTHR is an offset above VREQ in 80 mV steps (not an absolute voltage)
@@ -400,11 +352,6 @@ std::optional<int> AP33772S::tryReadOCPTHR()
     return tryReadU8(CMD_OCPTHR).transform([](const uint8_t v) { return static_cast<int>(v) * 50; });
 }
 
-int AP33772S::readOCPTHR()
-{
-    return tryReadOCPTHR().value_or(0);
-}
-
 bool AP33772S::setOCPTHR(const uint32_t current_ma)
 {
     constexpr uint32_t kMaxOcpMa = 5'500;
@@ -416,11 +363,6 @@ bool AP33772S::setOCPTHR(const uint32_t current_ma)
 std::optional<int> AP33772S::tryReadOTPTHR()
 {
     return tryReadU8(CMD_OTPTHR).transform([](const uint8_t v) { return static_cast<int>(v); });
-}
-
-int AP33772S::readOTPTHR()
-{
-    return tryReadOTPTHR().value_or(0);
 }
 
 bool AP33772S::setOTPTHR(const uint32_t temp_c)
@@ -435,11 +377,6 @@ bool AP33772S::setOTPTHR(const uint32_t temp_c)
 std::optional<int> AP33772S::tryReadDRTHR()
 {
     return tryReadU8(CMD_DRTHR).transform([](const uint8_t v) { return static_cast<int>(v); });
-}
-
-int AP33772S::readDRTHR()
-{
-    return tryReadDRTHR().value_or(0);
 }
 
 bool AP33772S::setDRTHR(const uint32_t temp_c)
@@ -514,24 +451,9 @@ std::optional<PDO_Entry> AP33772S::getPDOEntry(const int index) const noexcept
     return entry;
 }
 
-bool AP33772S::getPDOEntry(const int index, PDO_Entry &entry) const noexcept
-{
-    const auto opt = getPDOEntry(index);
-    if (!opt.has_value()) {
-        return false;
-    }
-    entry = *opt;
-    return true;
-}
-
 std::optional<uint8_t> AP33772S::tryReadMsgResult()
 {
     return tryReadU8(CMD_PD_MSGRLT).transform([](const uint8_t v) { return static_cast<uint8_t>(v & 0x07u); });
-}
-
-uint8_t AP33772S::readMsgResult()
-{
-    return tryReadMsgResult().value_or(0);
 }
 
 void AP33772S::clearActiveApdo() noexcept
@@ -542,19 +464,23 @@ void AP33772S::clearActiveApdo() noexcept
     if (_i2cPort) _i2cPort->unlockBus();
 }
 
-bool AP33772S::refreshAVS()
+bool AP33772S::refreshApdo(
+    const std::atomic<uint32_t> &rdo,
+    const uint8_t min_index,
+    const uint8_t max_index,
+    const uint32_t v_step_mv)
 {
     if (!_i2cPort) return false;
     _i2cPort->lockBus();
-    const uint32_t packed = _active_avs_rdo.load();
+    const uint32_t packed = rdo.load();
     const uint8_t index   = static_cast<uint8_t>((packed >> 16) & 0xFFu);
     const uint8_t v_sel   = static_cast<uint8_t>((packed >> 8) & 0xFFu);
     const uint8_t i_sel   = static_cast<uint8_t>(packed & 0xFFu);
 
     bool ok = false;
-    if (index >= 8) {
-        const uint32_t v_mv = static_cast<uint32_t>(v_sel) * 200u;
-        // HARD SAFETY ENVELOPE: Never refresh an AVS voltage outside [9.0V, 24.0V]
+    if (index >= min_index && index <= max_index) {
+        const uint32_t v_mv = static_cast<uint32_t>(v_sel) * v_step_mv;
+        // HARD SAFETY ENVELOPE: Never refresh an APDO voltage outside [9.0V, 24.0V]
         if (v_mv >= kSafeMinVoltageMv && v_mv <= kSafeMaxVoltageMv) {
             const auto payload = encodeRdoPayload(index, v_sel, i_sel);
             ok = i2c_write(AP33772S_ADDRESS, CMD_PD_REQMSG, payload);
@@ -564,26 +490,14 @@ bool AP33772S::refreshAVS()
     return ok;
 }
 
+bool AP33772S::refreshAVS()
+{
+    return refreshApdo(_active_avs_rdo, 8u, static_cast<uint8_t>(kMaxPdoEntries), 200u);
+}
+
 bool AP33772S::refreshPPS()
 {
-    if (!_i2cPort) return false;
-    _i2cPort->lockBus();
-    const uint32_t packed = _active_pps_rdo.load();
-    const uint8_t index   = static_cast<uint8_t>((packed >> 16) & 0xFFu);
-    const uint8_t v_sel   = static_cast<uint8_t>((packed >> 8) & 0xFFu);
-    const uint8_t i_sel   = static_cast<uint8_t>(packed & 0xFFu);
-
-    bool ok = false;
-    if (index >= 1 && index < 8) {
-        const uint32_t v_mv = static_cast<uint32_t>(v_sel) * 100u;
-        // HARD SAFETY ENVELOPE: Never refresh a PPS voltage outside [9.0V, 24.0V]
-        if (v_mv >= kSafeMinVoltageMv && v_mv <= kSafeMaxVoltageMv) {
-            const auto payload = encodeRdoPayload(index, v_sel, i_sel);
-            ok = i2c_write(AP33772S_ADDRESS, CMD_PD_REQMSG, payload);
-        }
-    }
-    _i2cPort->unlockBus();
-    return ok;
+    return refreshApdo(_active_pps_rdo, 1u, 7u, 100u);
 }
 
 bool AP33772S::setOutput(const uint8_t flag)
@@ -645,11 +559,6 @@ std::optional<uint8_t> AP33772S::tryReadMask()
     return tryReadU8(CMD_MASK);
 }
 
-uint8_t AP33772S::readMask()
-{
-    return tryReadMask().value_or(0);
-}
-
 std::optional<uint8_t> AP33772S::tryReadConfig()
 {
     return tryReadU8(CMD_CONFIG);
@@ -672,20 +581,7 @@ std::optional<uint8_t> AP33772S::tryReadSystem()
 
 int AP33772S::currentMap(const uint32_t current_ma) const noexcept
 {
-    if (current_ma > 5'000u) {
-        return -1;
-    }
-    if (current_ma < 1'250u) {
-        return 0;
-    }
-    if (current_ma == 5'000u) {
-        return 15;
-    }
-    if (current_ma >= 4'500u) {
-        return 14; // Bin 14 covers 4.50A - 4.99A (500 mA step)
-    }
-    const uint32_t mapped = ((current_ma - 1'250u) / 250u) + 1u;
-    return static_cast<int>(std::clamp<uint32_t>(mapped, 0u, 13u));
+    return currentBinFromMa(current_ma);
 }
 
 std::optional<uint8_t> AP33772S::tryReadU8(const uint8_t cmdAddr)

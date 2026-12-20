@@ -6,7 +6,6 @@
 
 static const char *TAG = "WIRE";
 
-HardwareSerial Serial;
 TwoWire Wire;
 
 TwoWire::TwoWire()
