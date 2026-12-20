@@ -90,7 +90,18 @@ bool PowerNegotiator::waitForContractSettling(
     const uint32_t expected_ireq_ma = AP33772S::quantizeCurrentMa(target_current_ma);
     const bool same_voltage_update  = _active_contract.valid && (target_voltage_mv == _active_contract.voltage_mv);
     bool ready_seen = false;
+    uint32_t saved_events = 0;
     uint32_t attempt = 0;
+    constexpr uint32_t kPreserveMask =
+        std::to_underlying(RotoEvent::NewPdo) |
+        std::to_underlying(RotoEvent::Fault) |
+        std::to_underlying(RotoEvent::Shutdown);
+    const auto restore_saved_events = [&]() {
+        if (use_interrupts && saved_events != 0) {
+            xTaskNotify(xTaskGetCurrentTaskHandle(), saved_events, eSetBits);
+            saved_events = 0;
+        }
+    };
 
     while (true) {
         if (esp_task_wdt_status(nullptr) == ESP_OK) {
@@ -98,28 +109,24 @@ bool PowerNegotiator::waitForContractSettling(
         }
         if (fault_active.load() || (shutdown_requested != nullptr && shutdown_requested->load())) {
             ESP_LOGE(TAG, "Aborting contract settling: fault or shutdown active.");
+            restore_saved_events();
             return false;
         }
 
         if (use_interrupts) {
             uint32_t notified_bits = 0;
-            // Clear only Ready on exit; re-post NewPdo/Fault/Shutdown so pending state stays armed for appTaskLoop()
+            // Clear all observed bits so NewPdo does not cause a busy-spin; re-post once on return
             const BaseType_t res = xTaskNotifyWait(
                 0,
-                std::to_underlying(RotoEvent::Ready),
+                std::to_underlying(RotoEvent::Ready) | kPreserveMask,
                 &notified_bits,
                 pdMS_TO_TICKS(kSettlePollIntervalMs)
             );
             if (res == pdTRUE) {
-                const uint32_t preserve_mask =
-                    std::to_underlying(RotoEvent::NewPdo) |
-                    std::to_underlying(RotoEvent::Fault) |
-                    std::to_underlying(RotoEvent::Shutdown);
-                if ((notified_bits & preserve_mask) != 0) {
-                    xTaskNotify(xTaskGetCurrentTaskHandle(), notified_bits & preserve_mask, eSetBits);
-                }
+                saved_events |= (notified_bits & kPreserveMask);
                 if (notified_bits & (std::to_underlying(RotoEvent::Fault) | std::to_underlying(RotoEvent::Shutdown))) {
                     ESP_LOGE(TAG, "Aborting contract settling: Fault/Shutdown notification received.");
+                    restore_saved_events();
                     return false;
                 }
                 if (notified_bits & std::to_underlying(RotoEvent::Ready)) {
@@ -134,6 +141,7 @@ bool PowerNegotiator::waitForContractSettling(
 
         if (fault_active.load() || (shutdown_requested != nullptr && shutdown_requested->load())) {
             ESP_LOGE(TAG, "Aborting contract settling: fault or shutdown active.");
+            restore_saved_events();
             return false;
         }
 
@@ -150,6 +158,7 @@ bool PowerNegotiator::waitForContractSettling(
         // Fast-abort on any non-success terminal code (>= 2: REJECT / INVALID / UNSUPPORTED / FAILED)
         if (msg_res >= 2) {
             ESP_LOGW(TAG, "Charger rejected/failed PDO request (CMD_PD_MSGRLT = %u).", msg_res);
+            restore_saved_events();
             return false;
         }
 
@@ -196,6 +205,7 @@ bool PowerNegotiator::waitForContractSettling(
                      static_cast<unsigned long>(target_voltage_mv),
                      static_cast<unsigned long>(target_current_ma),
                      static_cast<unsigned long>(attempt));
+            restore_saved_events();
             return true;
         }
 
@@ -207,6 +217,7 @@ bool PowerNegotiator::waitForContractSettling(
                      static_cast<unsigned long>(v_actual),
                      static_cast<unsigned long>(target_voltage_mv),
                      static_cast<unsigned long>(attempt));
+            restore_saved_events();
             return true;
         }
 
@@ -235,6 +246,7 @@ bool PowerNegotiator::waitForContractSettling(
              static_cast<unsigned long>(vreq_final),
              static_cast<unsigned long>(ireq_final),
              final_res);
+    restore_saved_events();
     return false;
 }
 
@@ -340,6 +352,10 @@ bool PowerNegotiator::attemptCandidate(
         tx_ok = _pd.setFixPDO(entry.index, req_ma);
     } else if (entry.is_epr) {
         tx_ok = _pd.setAVSPDO(entry.index, req_mv, req_ma);
+        if (tx_ok) {
+            // Arm keep-alive immediately so 350 ms refreshes run during up-to-1250 ms EPR transitions
+            avs_active.store(true);
+        }
     } else {
         avs_active.store(false);
         tx_ok = _pd.setPPSPDO(entry.index, req_mv, req_ma);

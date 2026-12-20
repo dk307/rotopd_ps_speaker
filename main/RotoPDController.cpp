@@ -167,11 +167,10 @@ esp_err_t RotoPDController::begin()
     }
 
     const auto vselmin_rb = _pd.tryReadVSELMIN();
-    if (!vselmin_rb.has_value() || *vselmin_rb < ROTOPD_MIN_VOLTAGE_MV || *vselmin_rb > ROTOPD_MAX_VOLTAGE_MV) {
-        ESP_LOGE(TAG, "VSELMIN readback verification failed (%lu mV outside [%lu mV, %lu mV])!",
+    if (!vselmin_rb.has_value() || *vselmin_rb != _config.negotiation.min_voltage_mv) {
+        ESP_LOGE(TAG, "VSELMIN readback verification failed (%lu mV, expected %lu mV)!",
                  static_cast<unsigned long>(vselmin_rb.value_or(0)),
-                 static_cast<unsigned long>(ROTOPD_MIN_VOLTAGE_MV),
-                 static_cast<unsigned long>(ROTOPD_MAX_VOLTAGE_MV));
+                 static_cast<unsigned long>(_config.negotiation.min_voltage_mv));
         return ESP_FAIL;
     }
 
@@ -311,6 +310,25 @@ void RotoPDController::stop()
 
     gpio_isr_handler_remove(_config.int_gpio);
 
+    // Isolate VOUT BEFORE waiting for worker exits so a hung callback cannot block isolation
+    constexpr uint32_t kStopIsolationRetries = 3;
+    constexpr uint32_t kStopRetryDelayMs     = 20;
+    bool isolated = false;
+    for (uint32_t retry = 0; retry < kStopIsolationRetries; ++retry) {
+        if (setOutput(false)) {
+            isolated = true;
+            break;
+        }
+        if (retry + 1 < kStopIsolationRetries) {
+            vTaskDelay(pdMS_TO_TICKS(kStopRetryDelayMs));
+        }
+    }
+    if (!isolated) {
+        ESP_LOGE(TAG, "Failed to isolate VOUT during stop() after %lu attempts; latching fault state.",
+                 static_cast<unsigned long>(kStopIsolationRetries));
+        _fault_active.store(true);
+    }
+
     if (TaskHandle_t h = _safety_task_handle.load(std::memory_order_acquire); h != nullptr) {
         xTaskNotify(h, std::to_underlying(SafetyEvent::Shutdown), eSetBits);
     }
@@ -333,24 +351,9 @@ void RotoPDController::stop()
     _safety_task_handle.store(nullptr, std::memory_order_release);
     _app_task_handle.store(nullptr, std::memory_order_release);
 
-    constexpr uint32_t kStopIsolationRetries = 3;
-    constexpr uint32_t kStopRetryDelayMs     = 20;
-    bool isolated = false;
-    for (uint32_t retry = 0; retry < kStopIsolationRetries; ++retry) {
-        if (setOutput(false)) {
-            isolated = true;
-            break;
-        }
-        if (retry + 1 < kStopIsolationRetries) {
-            vTaskDelay(pdMS_TO_TICKS(kStopRetryDelayMs));
-        }
+    if (isolated) {
+        ESP_LOGI(TAG, "RotoPD Controller stopped safely.");
     }
-    if (!isolated) {
-        ESP_LOGE(TAG, "Failed to isolate VOUT during stop() after %lu attempts; isolation remains pending.",
-                 static_cast<unsigned long>(kStopIsolationRetries));
-        return;
-    }
-    ESP_LOGI(TAG, "RotoPD Controller stopped safely.");
 }
 
 bool RotoPDController::isolateOutput()
@@ -386,8 +389,8 @@ void RotoPDController::latchFaultAndIsolate()
 bool RotoPDController::setOutput(const bool enable)
 {
     if (enable) {
-        if (_fault_active.load()) {
-            ESP_LOGE(TAG, "Refusing to enable VOUT: Fault condition is currently active!");
+        if (_fault_active.load() || !_running.load() || _shutdown_requested.load()) {
+            ESP_LOGE(TAG, "Refusing to enable VOUT: fault, shutdown, or stopped state active!");
             return false;
         }
 
@@ -411,21 +414,15 @@ bool RotoPDController::setOutput(const bool enable)
                  static_cast<unsigned long>(v_req),
                  static_cast<unsigned long>(ROTOPD_MIN_VOLTAGE_MV),
                  static_cast<unsigned long>(ROTOPD_MAX_VOLTAGE_MV));
-        if (!_pd.setOutput(1)) {
-            ESP_LOGE(TAG, "Driver refused to enable VOUT switch.");
-            return false;
-        }
-        // Immediately check if Core 0 latched a fault while the ON transaction was in flight
+        // Serialize the final fault/shutdown check and ON write under _output_state_mutex
         {
             std::lock_guard<std::mutex> lock(_output_state_mutex);
-            if (_fault_active.load() || _isolation_pending.load()) {
-                if (_pd.setOutput(0)) {
-                    _output_enabled.store(false);
-                    _isolation_pending.store(false);
-                } else {
-                    _isolation_pending.store(true);
-                }
-                ESP_LOGE(TAG, "Aborting VOUT enable: fault latched concurrently with ON command!");
+            if (_fault_active.load() || _isolation_pending.load() || !_running.load() || _shutdown_requested.load()) {
+                ESP_LOGE(TAG, "Aborting VOUT enable: fault or shutdown active before ON write!");
+                return false;
+            }
+            if (!_pd.setOutput(1)) {
+                ESP_LOGE(TAG, "Driver refused to enable VOUT switch.");
                 return false;
             }
         }
@@ -554,6 +551,7 @@ bool RotoPDController::waitForSourceCapabilities(const uint32_t timeout_ms)
         }
         if (hasFlag(notified_bits, RotoEvent::NewPdo)) {
             if (_pd.readSourceCapabilities() && _pd.getNumPDO() > 0) {
+                _new_pdo_received.store(true);
                 ESP_LOGI(TAG, "Source capabilities received via NEWPDO interrupt! (%d PDOs detected).",
                          _pd.getNumPDO());
                 return true;

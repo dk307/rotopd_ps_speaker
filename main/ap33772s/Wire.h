@@ -58,7 +58,7 @@ public:
 
     template<typename... Args>
     void printf(const char *fmt, Args&&... args) {
-        std::printf(fmt, std::forward<Args>(args)...);
+        std::printf(fmt, args...);
     }
 };
 
