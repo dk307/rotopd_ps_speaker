@@ -126,7 +126,7 @@ private:
     uint16_t _req_msg_raw = 0;
     std::array<uint16_t, 4> _ntc_raw{}; // Separate 16-bit registers: CMD_TR25 (0x0C)..CMD_TR100 (0x0F)
     std::array<uint16_t, MAX_PDO_ENTRIES> _src_pdos{};
-    uint8_t _active_reg = 0;
+    std::atomic<uint8_t> _active_reg{0};
 
     std::atomic<int> _bus_reset_count{0};
     std::atomic<int> _tx_count{0};

@@ -12,6 +12,16 @@ namespace {
 int s_dummy_bus = 0x1234;
 int s_dummy_dev = 0x5678;
 
+bool consumeFailure(std::atomic<int> &counter) noexcept {
+    int rem = counter.load();
+    while (rem > 0) {
+        if (counter.compare_exchange_weak(rem, rem - 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 esp_err_t cb_new_bus(const i2c_master_bus_config_t *cfg, i2c_master_bus_handle_t *ret_handle, int) {
     return Ap33772sMock::instance().handleNewBus(cfg, ret_handle);
 }
@@ -72,7 +82,7 @@ void Ap33772sMock::reset() {
         _req_msg_raw = 0;
         _ntc_raw.fill(0);
         _src_pdos.fill(0);
-        _active_reg = 0;
+        _active_reg.store(0, std::memory_order_relaxed);
         _last_gpio_cfg = {};
         _isr_pin = GPIO_NUM_NC;
         _isr_handler = nullptr;
@@ -316,20 +326,11 @@ esp_err_t Ap33772sMock::handleProbe(i2c_master_bus_handle_t, uint16_t addr, int)
 }
 esp_err_t Ap33772sMock::handleTransmit(i2c_master_dev_handle_t, const uint8_t *buf, size_t size, int) {
     _tx_count.fetch_add(1);
-    int tx_rem = _fail_tx_remaining.load();
-    while (tx_rem > 0) {
-        if (_fail_tx_remaining.compare_exchange_weak(tx_rem, tx_rem - 1)) {
-            return ESP_ERR_TIMEOUT;
-        }
-    }
-    int wr_rem = _fail_write_remaining.load();
-    while (wr_rem > 0) {
-        if (_fail_write_remaining.compare_exchange_weak(wr_rem, wr_rem - 1)) {
-            return ESP_ERR_TIMEOUT;
-        }
+    if (consumeFailure(_fail_tx_remaining) || consumeFailure(_fail_write_remaining)) {
+        return ESP_ERR_TIMEOUT;
     }
     if (size >= 1) {
-        _active_reg = buf[0];
+        _active_reg.store(buf[0], std::memory_order_relaxed);
         if (size > 1) {
             applyRegisterWrite(buf[0], std::span<const uint8_t>(buf + 1, size - 1));
         }
@@ -338,34 +339,22 @@ esp_err_t Ap33772sMock::handleTransmit(i2c_master_dev_handle_t, const uint8_t *b
 }
 esp_err_t Ap33772sMock::handleReceive(i2c_master_dev_handle_t, uint8_t *buf, size_t size, int) {
     _rx_count.fetch_add(1);
-    int rx_rem = _fail_rx_remaining.load();
-    while (rx_rem > 0) {
-        if (_fail_rx_remaining.compare_exchange_weak(rx_rem, rx_rem - 1)) {
-            return ESP_ERR_TIMEOUT;
-        }
+    if (consumeFailure(_fail_rx_remaining)) {
+        return ESP_ERR_TIMEOUT;
     }
-    readRegisters(_active_reg, std::span<uint8_t>(buf, size));
+    readRegisters(_active_reg.load(std::memory_order_relaxed), std::span<uint8_t>(buf, size));
     return ESP_OK;
 }
 esp_err_t Ap33772sMock::handleTransmitReceive(i2c_master_dev_handle_t, const uint8_t *wbuf, size_t wsize, uint8_t *rbuf, size_t rsize, int) {
     _tx_count.fetch_add(1);
     _rx_count.fetch_add(1);
-    int tx_rem = _fail_tx_remaining.load();
-    while (tx_rem > 0) {
-        if (_fail_tx_remaining.compare_exchange_weak(tx_rem, tx_rem - 1)) {
-            return ESP_ERR_TIMEOUT;
-        }
-    }
-    int rx_rem = _fail_rx_remaining.load();
-    while (rx_rem > 0) {
-        if (_fail_rx_remaining.compare_exchange_weak(rx_rem, rx_rem - 1)) {
-            return ESP_ERR_TIMEOUT;
-        }
+    if (consumeFailure(_fail_tx_remaining) || consumeFailure(_fail_rx_remaining)) {
+        return ESP_ERR_TIMEOUT;
     }
     if (wsize >= 1) {
-        _active_reg = wbuf[0];
+        _active_reg.store(wbuf[0], std::memory_order_relaxed);
     }
-    readRegisters(_active_reg, std::span<uint8_t>(rbuf, rsize));
+    readRegisters(_active_reg.load(std::memory_order_relaxed), std::span<uint8_t>(rbuf, rsize));
     return ESP_OK;
 }
 esp_err_t Ap33772sMock::handleGpioConfig(const gpio_config_t *cfg) {
