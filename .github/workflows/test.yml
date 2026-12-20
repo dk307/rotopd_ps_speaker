@@ -1,0 +1,120 @@
+name: Test Suite (ESP-IDF v6.1)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-test:
+    name: Host Unit Tests & Coverage (Linux + CMock)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: espressif/idf:v6.1
+
+    steps:
+      - name: Checkout repository
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.ref }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          AUTH=$(printf "x-access-token:%s" "$GITHUB_TOKEN" | base64 -w0)
+          git init --object-format=sha256 "$GITHUB_WORKSPACE"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --depth=1 origin "+${TARGET_REF}:refs/remotes/origin/target"
+          git checkout --detach refs/remotes/origin/target
+
+      - name: Install host test dependencies (ruby, libbsd-dev)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ruby libbsd-dev
+
+      - name: Build and run host tests with coverage
+        shell: bash
+        working-directory: components/rotopd/test_apps/host_test
+        run: |
+          source /opt/esp/idf/export.sh
+          idf.py -DROTOPD_COVERAGE=ON build
+          timeout 30s ./build/rotopd_host_test.elf
+
+      - name: Generate gcov coverage summary
+        shell: bash
+        working-directory: components/rotopd/test_apps/host_test
+        run: |
+          mkdir -p coverage
+          cd coverage
+          OBJ_ROOT="../build/esp-idf/rotopd/CMakeFiles/__idf_rotopd.dir"
+          {
+            echo "## Host Test Code Coverage (gcov)"
+            echo '```text'
+            gcov -b -o "$OBJ_ROOT" \
+              "$OBJ_ROOT/PowerNegotiator.cpp.gcda" \
+              "$OBJ_ROOT/RotoPDController.cpp.gcda" \
+              | grep -A 3 "File '.*components/rotopd/"
+            gcov -b -o "$OBJ_ROOT/ap33772s" \
+              "$OBJ_ROOT/ap33772s/AP33772S.cpp.gcda" \
+              "$OBJ_ROOT/ap33772s/Wire.cpp.gcda" \
+              | grep -A 3 "File '.*components/rotopd/"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rotopd-host-coverage
+          path: components/rotopd/test_apps/host_test/coverage/*.gcov
+          if-no-files-found: ignore
+          retention-days: 14
+
+  build-target-test:
+    name: Build Target Test App (ESP32-S3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: espressif/idf:v6.1
+
+    steps:
+      - name: Checkout repository
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.ref }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          AUTH=$(printf "x-access-token:%s" "$GITHUB_TOKEN" | base64 -w0)
+          git init --object-format=sha256 "$GITHUB_WORKSPACE"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --depth=1 origin "+${TARGET_REF}:refs/remotes/origin/target"
+          git checkout --detach refs/remotes/origin/target
+
+      - name: Build ESP32-S3 target_test app
+        shell: bash
+        working-directory: components/rotopd/test_apps/target_test
+        run: |
+          source /opt/esp/idf/export.sh
+          idf.py build
+          idf.py size
+
+      - name: Upload target_test firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rotopd-target-test-esp32s3
+          path: |
+            components/rotopd/test_apps/target_test/build/rotopd_target_test.bin
+            components/rotopd/test_apps/target_test/build/rotopd_target_test.elf
+            components/rotopd/test_apps/target_test/build/bootloader/bootloader.bin
+            components/rotopd/test_apps/target_test/build/partition_table/partition-table.bin
+            components/rotopd/test_apps/target_test/build/flash_args
+          retention-days: 14
