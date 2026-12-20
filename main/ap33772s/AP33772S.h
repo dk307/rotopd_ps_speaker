@@ -253,9 +253,6 @@ public:
     /**
      * @brief Quantize requested current (mA) to the exact AP33772S 4-bit CURRENT_SEL bin value (mA).
      */
-    /**
-     * @brief Quantize requested current (mA) to the exact AP33772S 4-bit CURRENT_SEL bin value (mA).
-     */
     [[nodiscard]] static constexpr uint32_t quantizeCurrentMa(const uint32_t current_ma) noexcept {
         if (current_ma < 1'250u) return 1'000u;
         if (current_ma >= 5'000u) return 5'000u;

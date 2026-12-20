@@ -152,8 +152,8 @@ esp_err_t RotoPDController::begin()
         ESP_LOGE(TAG, "Failed to command initial VOUT OFF (CMD_SYSTEM=0x11)!");
         return ESP_FAIL;
     }
-    if (const auto sys_rb = _pd.tryReadSystem(); !sys_rb.has_value() || ((*sys_rb & 0x11u) != 0x11u)) {
-        ESP_LOGE(TAG, "CMD_SYSTEM readback verification failed (0x%02X) — VOUT OFF not confirmed!",
+    if (const auto sys_rb = _pd.tryReadSystem(); !sys_rb.has_value() || ((*sys_rb & 0x03u) != 0x01u)) {
+        ESP_LOGE(TAG, "CMD_SYSTEM readback verification failed (0x%02X) — VOUT OFF (VOUTCTL=01) not confirmed!",
                  sys_rb.value_or(0));
         return ESP_FAIL;
     }
@@ -373,6 +373,8 @@ void RotoPDController::latchFaultAndIsolate()
     {
         std::lock_guard<std::mutex> lock(_output_state_mutex);
         _fault_active.store(true);
+        _avs_active.store(false);
+        _pd.clearActiveApdo();
         if (_pd.setOutput(0)) {
             _output_enabled.store(false);
             _isolation_pending.store(false);
@@ -645,9 +647,12 @@ void RotoPDController::safetyTaskLoop()
             vTaskDelay(pdMS_TO_TICKS(kI2cFailureBackoffMs));
             continue;
         }
-        // Do not sleep on edge-triggered ISR while PD_INT remains latched HIGH
+        // Do not sleep on edge-triggered ISR while PD_INT remains latched HIGH, and yield with backoff to feed IDLE0 WDT
         if (gpio_get_level(_config.int_gpio) == 1) {
-            taskYIELD();
+            ESP_LOGW(TAG, "PD_INT remains HIGH after %lu drains; backing off %lu ms to avoid IDLE0 starvation.",
+                     static_cast<unsigned long>(kMaxConsecutiveIrqDrains),
+                     static_cast<unsigned long>(kI2cFailureBackoffMs));
+            vTaskDelay(pdMS_TO_TICKS(kI2cFailureBackoffMs));
             continue;
         }
 
@@ -701,8 +706,9 @@ void RotoPDController::safetyTaskLoop()
                     consecutive_keepalive_fails = 0;
                 } else {
                     ++consecutive_keepalive_fails;
-                    // For AVS (350 ms cadence inside 250-500 ms tSinkEPRKeepAlive), a single miss exceeds spec
-                    const uint32_t max_fails = avs_after ? 1u : kMaxConsecutiveKeepaliveFails;
+                    // Allow 1 retry (2 * 350 ms = 700 ms < 750-1000 ms tSourceEPRKeepAlive) before isolating AVS
+                    constexpr uint32_t kMaxConsecutiveAvsFails = 2;
+                    const uint32_t max_fails = avs_after ? kMaxConsecutiveAvsFails : kMaxConsecutiveKeepaliveFails;
                     ESP_LOGE(TAG, "Keep-alive refresh failed (%lu/%lu)!",
                              static_cast<unsigned long>(consecutive_keepalive_fails),
                              static_cast<unsigned long>(max_fails));
@@ -855,10 +861,7 @@ void RotoPDController::appTaskLoop()
             ESP_LOGE(TAG, "I2C BUS LOST [Core 1]: %lu consecutive voltage read failures from AP33772S (0x%02X)! Isolating VOUT.",
                      static_cast<unsigned long>(consecutive_i2c_failures),
                      AP33772S_ADDRESS);
-            if (_output_enabled.load()) {
-                (void)setOutput(false);
-            }
-            _fault_active.store(true);
+            latchFaultAndIsolate();
             continue;
         }
         consecutive_i2c_failures = 0;
@@ -883,8 +886,7 @@ void RotoPDController::appTaskLoop()
                          static_cast<unsigned long>(v_mv),
                          static_cast<unsigned long>(ROTOPD_VBUS_UVP_CUTOFF_MV),
                          static_cast<unsigned long>(ROTOPD_VBUS_OVP_CUTOFF_MV));
-                (void)setOutput(false);
-                _fault_active.store(true);
+                latchFaultAndIsolate();
                 continue;
             }
         }
