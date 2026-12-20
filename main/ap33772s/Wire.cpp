@@ -198,12 +198,9 @@ uint8_t TwoWire::endTransmission(bool sendStop)
 
     esp_err_t err = ESP_OK;
     if (_tx_len > 0) {
-        err = i2c_master_transmit(dev, _tx_buf.data(), _tx_len, kI2cTransactionTimeoutMs);
-        if (err == ESP_ERR_TIMEOUT || err == ESP_ERR_INVALID_STATE) {
-            if (recoverBusLocked() == ESP_OK) {
-                err = i2c_master_transmit(dev, _tx_buf.data(), _tx_len, kI2cTransactionTimeoutMs);
-            }
-        }
+        err = transmitWithRecovery([&]() {
+            return i2c_master_transmit(dev, _tx_buf.data(), _tx_len, kI2cTransactionTimeoutMs);
+        });
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "I2C write to 0x%02X failed (%zu byte(s)): %s",
                      _tx_address & 0x7F, _tx_len, esp_err_to_name(err));
@@ -243,12 +240,9 @@ uint8_t TwoWire::requestFrom(uint8_t address, size_t quantity, bool sendStop)
     // Standard I2C transaction timeout waiting for transfer completion
     constexpr int kI2cTransactionTimeoutMs = 100;
 
-    esp_err_t err = i2c_master_receive(dev, _rx_buf.data(), quantity, kI2cTransactionTimeoutMs);
-    if (err == ESP_ERR_TIMEOUT || err == ESP_ERR_INVALID_STATE) {
-        if (recoverBusLocked() == ESP_OK) {
-            err = i2c_master_receive(dev, _rx_buf.data(), quantity, kI2cTransactionTimeoutMs);
-        }
-    }
+    const esp_err_t err = transmitWithRecovery([&]() {
+        return i2c_master_receive(dev, _rx_buf.data(), quantity, kI2cTransactionTimeoutMs);
+    });
     if (err == ESP_OK) {
         _rx_len = quantity;
     } else {
@@ -291,12 +285,9 @@ bool TwoWire::writeBytes(const uint8_t address, const std::span<const uint8_t> t
     }
 
     constexpr int kI2cTransactionTimeoutMs = 100;
-    esp_err_t err = i2c_master_transmit(dev, tx_data.data(), tx_data.size(), kI2cTransactionTimeoutMs);
-    if (err == ESP_ERR_TIMEOUT || err == ESP_ERR_INVALID_STATE) {
-        if (recoverBusLocked() == ESP_OK) {
-            err = i2c_master_transmit(dev, tx_data.data(), tx_data.size(), kI2cTransactionTimeoutMs);
-        }
-    }
+    const esp_err_t err = transmitWithRecovery([&]() {
+        return i2c_master_transmit(dev, tx_data.data(), tx_data.size(), kI2cTransactionTimeoutMs);
+    });
 
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "I2C writeBytes to 0x%02X failed (%zu byte(s)): %s",
@@ -325,22 +316,14 @@ bool TwoWire::writeRead(const uint8_t address, const std::span<const uint8_t> tx
     }
 
     constexpr int kI2cTransactionTimeoutMs = 100;
-    esp_err_t err = i2c_master_transmit_receive(
-        dev,
-        tx_data.data(), tx_data.size(),
-        rx_data.data(), rx_data.size(),
-        kI2cTransactionTimeoutMs
-    );
-    if (err == ESP_ERR_TIMEOUT || err == ESP_ERR_INVALID_STATE) {
-        if (recoverBusLocked() == ESP_OK) {
-            err = i2c_master_transmit_receive(
-                dev,
-                tx_data.data(), tx_data.size(),
-                rx_data.data(), rx_data.size(),
-                kI2cTransactionTimeoutMs
-            );
-        }
-    }
+    const esp_err_t err = transmitWithRecovery([&]() {
+        return i2c_master_transmit_receive(
+            dev,
+            tx_data.data(), tx_data.size(),
+            rx_data.data(), rx_data.size(),
+            kI2cTransactionTimeoutMs
+        );
+    });
 
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "I2C writeRead to 0x%02X failed (tx=%zu, rx=%zu): %s",

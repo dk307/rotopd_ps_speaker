@@ -104,6 +104,15 @@ private:
     [[nodiscard]] i2c_master_dev_handle_t getDeviceHandle(uint8_t address);
     [[nodiscard]] esp_err_t recoverBusLocked(); // Caller must hold _mutex
 
+    template <typename Op>
+    [[nodiscard]] esp_err_t transmitWithRecovery(Op &&op) {
+        esp_err_t err = op();
+        if ((err == ESP_ERR_TIMEOUT || err == ESP_ERR_INVALID_STATE) && recoverBusLocked() == ESP_OK) {
+            err = op();
+        }
+        return err;
+    }
+
     i2c_master_bus_handle_t _bus_handle = nullptr;
     std::array<i2c_master_dev_handle_t, kMaxDeviceHandles> _dev_handles{};
     StaticSemaphore_t _mutex_buf{};

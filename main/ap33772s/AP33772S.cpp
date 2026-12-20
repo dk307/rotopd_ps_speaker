@@ -154,16 +154,29 @@ void AP33772S::mapPPSAVSInfo()
     }
 }
 
-bool AP33772S::setFixPDO(const int pdoIndex, const uint32_t max_current_ma)
+bool AP33772S::sendPdoRequest(
+    const int pdoIndex,
+    const uint32_t target_voltage_mv,
+    const uint32_t max_current_ma,
+    const uint32_t v_step_mv)
 {
     const auto entry = getPDOEntry(pdoIndex);
-    if (!entry.has_value() || entry->is_apdo || max_current_ma == 0) {
+    if (!entry.has_value() || max_current_ma == 0 || !_i2cPort) {
         return false;
     }
 
-    // HARD SAFETY ENVELOPE: Never request a fixed PDO outside [9.0V, 24.0V]
-    if (entry->max_mv < kSafeMinVoltageMv || entry->max_mv > kSafeMaxVoltageMv) {
-        ESP_LOGW(TAG, "Fixed PDO voltage (%lu mV) out of safe bounds [9V, 24V]. Request rejected.",
+    // HARD SAFETY ENVELOPE: Never request a PDO outside [9.0V, 24.0V]
+    if (target_voltage_mv < kSafeMinVoltageMv || target_voltage_mv > kSafeMaxVoltageMv) {
+        ESP_LOGW(TAG, "PDO #%d voltage (%lu mV) out of safe bounds [9V, 24V]. Request rejected.",
+                 pdoIndex, static_cast<unsigned long>(target_voltage_mv));
+        return false;
+    }
+
+    if (entry->is_apdo && (target_voltage_mv < entry->min_mv || target_voltage_mv > entry->max_mv)) {
+        ESP_LOGW(TAG, "PDO #%d voltage (%lu mV) outside range [%lu, %lu].",
+                 pdoIndex,
+                 static_cast<unsigned long>(target_voltage_mv),
+                 static_cast<unsigned long>(entry->min_mv),
                  static_cast<unsigned long>(entry->max_mv));
         return false;
     }
@@ -171,105 +184,60 @@ bool AP33772S::setFixPDO(const int pdoIndex, const uint32_t max_current_ma)
     const int cur_mapped = currentMap(max_current_ma);
     const uint8_t max_cur_idx = pdoCurrentIndex(_raw_pdos[static_cast<size_t>(pdoIndex - 1)]);
     if (cur_mapped < 0 || static_cast<uint8_t>(cur_mapped) > max_cur_idx) {
-        ESP_LOGW(TAG, "Fixed PDO current (%lu mA) not in range.", static_cast<unsigned long>(max_current_ma));
+        ESP_LOGW(TAG, "PDO #%d current (%lu mA) not in range.",
+                 pdoIndex, static_cast<unsigned long>(max_current_ma));
         return false;
     }
 
-    const auto payload = encodeRdoPayload(
-        static_cast<uint8_t>(pdoIndex),
-        0u,
-        static_cast<uint8_t>(cur_mapped)
-    );
-    if (!i2c_write(AP33772S_ADDRESS, CMD_PD_REQMSG, payload)) {
+    const uint8_t v_sel = (v_step_mv > 0) ? static_cast<uint8_t>(target_voltage_mv / v_step_mv) : 0u;
+    const uint8_t i_sel = static_cast<uint8_t>(cur_mapped);
+    const auto payload = encodeRdoPayload(static_cast<uint8_t>(pdoIndex), v_sel, i_sel);
+
+    // Serialize REQMSG write and active RDO bookkeeping against Core 0 keep-alive refreshes
+    _i2cPort->lockBus();
+    const bool ok = i2c_write(AP33772S_ADDRESS, CMD_PD_REQMSG, payload);
+    if (ok) {
+        const uint32_t packed = packRdo(static_cast<uint8_t>(pdoIndex), v_sel, i_sel);
+        if (!entry->is_apdo) {
+            _active_avs_rdo.store(0);
+            _active_pps_rdo.store(0);
+        } else if (entry->is_epr) {
+            _active_pps_rdo.store(0);
+            _active_avs_rdo.store(packed);
+        } else {
+            _active_avs_rdo.store(0);
+            _active_pps_rdo.store(packed);
+        }
+    }
+    _i2cPort->unlockBus();
+    return ok;
+}
+
+bool AP33772S::setFixPDO(const int pdoIndex, const uint32_t max_current_ma)
+{
+    const auto entry = getPDOEntry(pdoIndex);
+    if (!entry.has_value() || entry->is_apdo) {
         return false;
     }
-
-    _active_avs_rdo.store(0);
-    _active_pps_rdo.store(0);
-    return true;
+    return sendPdoRequest(pdoIndex, entry->max_mv, max_current_ma, 0u);
 }
 
 bool AP33772S::setPPSPDO(const int pdoIndex, const uint32_t target_voltage_mv, const uint32_t max_current_ma)
 {
     const auto entry = getPDOEntry(pdoIndex);
-    if (!entry.has_value() || entry->is_epr || !entry->is_apdo || max_current_ma == 0) {
+    if (!entry.has_value() || entry->is_epr || !entry->is_apdo) {
         return false;
     }
-
-    // HARD SAFETY ENVELOPE: Never request a PPS voltage outside [9.0V, 24.0V]
-    if (target_voltage_mv < kSafeMinVoltageMv || target_voltage_mv > kSafeMaxVoltageMv) {
-        ESP_LOGW(TAG, "PPS voltage (%lu mV) out of safe bounds [9V, 24V]. Request rejected.",
-                 static_cast<unsigned long>(target_voltage_mv));
-        return false;
-    }
-
-    if (target_voltage_mv < entry->min_mv || target_voltage_mv > entry->max_mv) {
-        ESP_LOGW(TAG, "PPS voltage (%lu mV) outside PDO range [%lu, %lu].",
-                 static_cast<unsigned long>(target_voltage_mv),
-                 static_cast<unsigned long>(entry->min_mv),
-                 static_cast<unsigned long>(entry->max_mv));
-        return false;
-    }
-
-    const int cur_mapped = currentMap(max_current_ma);
-    const uint8_t max_cur_idx = pdoCurrentIndex(_raw_pdos[static_cast<size_t>(pdoIndex - 1)]);
-    if (cur_mapped < 0 || static_cast<uint8_t>(cur_mapped) > max_cur_idx) {
-        ESP_LOGW(TAG, "PPS current (%lu mA) not in range.", static_cast<unsigned long>(max_current_ma));
-        return false;
-    }
-
-    const uint8_t v_sel = static_cast<uint8_t>(target_voltage_mv / 100u);
-    const uint8_t i_sel = static_cast<uint8_t>(cur_mapped);
-    const auto payload = encodeRdoPayload(static_cast<uint8_t>(pdoIndex), v_sel, i_sel);
-    if (!i2c_write(AP33772S_ADDRESS, CMD_PD_REQMSG, payload)) {
-        return false;
-    }
-
-    _active_avs_rdo.store(0);
-    _active_pps_rdo.store(packRdo(static_cast<uint8_t>(pdoIndex), v_sel, i_sel));
-    return true;
+    return sendPdoRequest(pdoIndex, target_voltage_mv, max_current_ma, 100u);
 }
 
 bool AP33772S::setAVSPDO(const int pdoIndex, const uint32_t target_voltage_mv, const uint32_t max_current_ma)
 {
     const auto entry = getPDOEntry(pdoIndex);
-    if (!entry.has_value() || !entry->is_epr || !entry->is_apdo || max_current_ma == 0) {
+    if (!entry.has_value() || !entry->is_epr || !entry->is_apdo) {
         return false;
     }
-
-    // HARD SAFETY ENVELOPE: Never request an AVS voltage outside [9.0V, 24.0V]
-    if (target_voltage_mv < kSafeMinVoltageMv || target_voltage_mv > kSafeMaxVoltageMv) {
-        ESP_LOGW(TAG, "AVS voltage (%lu mV) out of safe bounds [9V, 24V]. Request rejected.",
-                 static_cast<unsigned long>(target_voltage_mv));
-        return false;
-    }
-
-    // Enforce decoded PDO minimum (15,000 mV or 20,000 mV) and maximum
-    if (target_voltage_mv < entry->min_mv || target_voltage_mv > entry->max_mv) {
-        ESP_LOGW(TAG, "AVS voltage (%lu mV) not in PDO range [%lu, %lu].",
-                 static_cast<unsigned long>(target_voltage_mv),
-                 static_cast<unsigned long>(entry->min_mv),
-                 static_cast<unsigned long>(entry->max_mv));
-        return false;
-    }
-
-    const int cur_mapped = currentMap(max_current_ma);
-    const uint8_t max_cur_idx = pdoCurrentIndex(_raw_pdos[static_cast<size_t>(pdoIndex - 1)]);
-    if (cur_mapped < 0 || static_cast<uint8_t>(cur_mapped) > max_cur_idx) {
-        ESP_LOGW(TAG, "AVS current (%lu mA) not in range.", static_cast<unsigned long>(max_current_ma));
-        return false;
-    }
-
-    const uint8_t v_sel = static_cast<uint8_t>(target_voltage_mv / 200u);
-    const uint8_t i_sel = static_cast<uint8_t>(cur_mapped);
-    const auto payload = encodeRdoPayload(static_cast<uint8_t>(pdoIndex), v_sel, i_sel);
-    if (!i2c_write(AP33772S_ADDRESS, CMD_PD_REQMSG, payload)) {
-        return false;
-    }
-
-    _active_pps_rdo.store(0);
-    _active_avs_rdo.store(packRdo(static_cast<uint8_t>(pdoIndex), v_sel, i_sel));
-    return true;
+    return sendPdoRequest(pdoIndex, target_voltage_mv, max_current_ma, 200u);
 }
 
 bool AP33772S::setNTC(const uint16_t tr25, const uint16_t tr50, const uint16_t tr75, const uint16_t tr100)
@@ -377,18 +345,21 @@ bool AP33772S::setVSELMIN(const uint32_t voltage_mv)
     return i2c_write(AP33772S_ADDRESS, CMD_VSELMIN, payload);
 }
 
+std::optional<int> AP33772S::tryReadUVPTHR()
+{
+    return tryReadU8(CMD_UVPTHR).and_then([](const uint8_t code) -> std::optional<int> {
+        switch (code) {
+            case 1: return 80;
+            case 2: return 75;
+            case 3: return 70;
+            default: return std::nullopt;
+        }
+    });
+}
+
 int AP33772S::readUVPTHR()
 {
-    std::array<uint8_t, 1> raw{};
-    if (!i2c_read(AP33772S_ADDRESS, CMD_UVPTHR, raw)) {
-        return -1;
-    }
-    switch (raw[0]) {
-        case 1: return 80;
-        case 2: return 75;
-        case 3: return 70;
-        default: return -1;
-    }
+    return tryReadUVPTHR().value_or(-1);
 }
 
 bool AP33772S::setUVPTHR(const uint32_t percent)
@@ -404,13 +375,14 @@ bool AP33772S::setUVPTHR(const uint32_t percent)
     return i2c_write(AP33772S_ADDRESS, CMD_UVPTHR, payload);
 }
 
+std::optional<int> AP33772S::tryReadOVPTHR()
+{
+    return tryReadU8(CMD_OVPTHR).transform([](const uint8_t v) { return static_cast<int>(v) * 80; });
+}
+
 int AP33772S::readOVPTHR()
 {
-    std::array<uint8_t, 1> raw{};
-    if (!i2c_read(AP33772S_ADDRESS, CMD_OVPTHR, raw)) {
-        return 0;
-    }
-    return static_cast<int>(raw[0] * 80);
+    return tryReadOVPTHR().value_or(0);
 }
 
 bool AP33772S::setOVPTHR(const uint32_t offset_mv)
@@ -423,13 +395,14 @@ bool AP33772S::setOVPTHR(const uint32_t offset_mv)
     return i2c_write(AP33772S_ADDRESS, CMD_OVPTHR, payload);
 }
 
+std::optional<int> AP33772S::tryReadOCPTHR()
+{
+    return tryReadU8(CMD_OCPTHR).transform([](const uint8_t v) { return static_cast<int>(v) * 50; });
+}
+
 int AP33772S::readOCPTHR()
 {
-    std::array<uint8_t, 1> raw{};
-    if (!i2c_read(AP33772S_ADDRESS, CMD_OCPTHR, raw)) {
-        return 0;
-    }
-    return static_cast<int>(raw[0] * 50);
+    return tryReadOCPTHR().value_or(0);
 }
 
 bool AP33772S::setOCPTHR(const uint32_t current_ma)
@@ -440,13 +413,14 @@ bool AP33772S::setOCPTHR(const uint32_t current_ma)
     return i2c_write(AP33772S_ADDRESS, CMD_OCPTHR, payload);
 }
 
+std::optional<int> AP33772S::tryReadOTPTHR()
+{
+    return tryReadU8(CMD_OTPTHR).transform([](const uint8_t v) { return static_cast<int>(v); });
+}
+
 int AP33772S::readOTPTHR()
 {
-    std::array<uint8_t, 1> raw{};
-    if (!i2c_read(AP33772S_ADDRESS, CMD_OTPTHR, raw)) {
-        return 0;
-    }
-    return static_cast<int>(raw[0]);
+    return tryReadOTPTHR().value_or(0);
 }
 
 bool AP33772S::setOTPTHR(const uint32_t temp_c)
@@ -458,13 +432,14 @@ bool AP33772S::setOTPTHR(const uint32_t temp_c)
     return i2c_write(AP33772S_ADDRESS, CMD_OTPTHR, payload);
 }
 
+std::optional<int> AP33772S::tryReadDRTHR()
+{
+    return tryReadU8(CMD_DRTHR).transform([](const uint8_t v) { return static_cast<int>(v); });
+}
+
 int AP33772S::readDRTHR()
 {
-    std::array<uint8_t, 1> raw{};
-    if (!i2c_read(AP33772S_ADDRESS, CMD_DRTHR, raw)) {
-        return 0;
-    }
-    return static_cast<int>(raw[0]);
+    return tryReadDRTHR().value_or(0);
 }
 
 bool AP33772S::setDRTHR(const uint32_t temp_c)
@@ -559,46 +534,56 @@ uint8_t AP33772S::readMsgResult()
     return tryReadMsgResult().value_or(0);
 }
 
+void AP33772S::clearActiveApdo() noexcept
+{
+    if (_i2cPort) _i2cPort->lockBus();
+    _active_avs_rdo.store(0);
+    _active_pps_rdo.store(0);
+    if (_i2cPort) _i2cPort->unlockBus();
+}
+
 bool AP33772S::refreshAVS()
 {
+    if (!_i2cPort) return false;
+    _i2cPort->lockBus();
     const uint32_t packed = _active_avs_rdo.load();
     const uint8_t index   = static_cast<uint8_t>((packed >> 16) & 0xFFu);
     const uint8_t v_sel   = static_cast<uint8_t>((packed >> 8) & 0xFFu);
     const uint8_t i_sel   = static_cast<uint8_t>(packed & 0xFFu);
 
-    if (index < 8) {
-        return false;
+    bool ok = false;
+    if (index >= 8) {
+        const uint32_t v_mv = static_cast<uint32_t>(v_sel) * 200u;
+        // HARD SAFETY ENVELOPE: Never refresh an AVS voltage outside [9.0V, 24.0V]
+        if (v_mv >= kSafeMinVoltageMv && v_mv <= kSafeMaxVoltageMv) {
+            const auto payload = encodeRdoPayload(index, v_sel, i_sel);
+            ok = i2c_write(AP33772S_ADDRESS, CMD_PD_REQMSG, payload);
+        }
     }
-
-    const uint32_t v_mv = static_cast<uint32_t>(v_sel) * 200u;
-    // HARD SAFETY ENVELOPE: Never refresh an AVS voltage outside [9.0V, 24.0V]
-    if (v_mv < kSafeMinVoltageMv || v_mv > kSafeMaxVoltageMv) {
-        return false;
-    }
-
-    const auto payload = encodeRdoPayload(index, v_sel, i_sel);
-    return i2c_write(AP33772S_ADDRESS, CMD_PD_REQMSG, payload);
+    _i2cPort->unlockBus();
+    return ok;
 }
 
 bool AP33772S::refreshPPS()
 {
+    if (!_i2cPort) return false;
+    _i2cPort->lockBus();
     const uint32_t packed = _active_pps_rdo.load();
     const uint8_t index   = static_cast<uint8_t>((packed >> 16) & 0xFFu);
     const uint8_t v_sel   = static_cast<uint8_t>((packed >> 8) & 0xFFu);
     const uint8_t i_sel   = static_cast<uint8_t>(packed & 0xFFu);
 
-    if (index < 1 || index >= 8) {
-        return false;
+    bool ok = false;
+    if (index >= 1 && index < 8) {
+        const uint32_t v_mv = static_cast<uint32_t>(v_sel) * 100u;
+        // HARD SAFETY ENVELOPE: Never refresh a PPS voltage outside [9.0V, 24.0V]
+        if (v_mv >= kSafeMinVoltageMv && v_mv <= kSafeMaxVoltageMv) {
+            const auto payload = encodeRdoPayload(index, v_sel, i_sel);
+            ok = i2c_write(AP33772S_ADDRESS, CMD_PD_REQMSG, payload);
+        }
     }
-
-    const uint32_t v_mv = static_cast<uint32_t>(v_sel) * 100u;
-    // HARD SAFETY ENVELOPE: Never refresh a PPS voltage outside [9.0V, 24.0V]
-    if (v_mv < kSafeMinVoltageMv || v_mv > kSafeMaxVoltageMv) {
-        return false;
-    }
-
-    const auto payload = encodeRdoPayload(index, v_sel, i_sel);
-    return i2c_write(AP33772S_ADDRESS, CMD_PD_REQMSG, payload);
+    _i2cPort->unlockBus();
+    return ok;
 }
 
 bool AP33772S::setOutput(const uint8_t flag)
@@ -678,6 +663,11 @@ std::optional<uint8_t> AP33772S::tryReadPdConfig()
 std::optional<uint8_t> AP33772S::tryReadOpMode()
 {
     return tryReadU8(CMD_OPMODE);
+}
+
+std::optional<uint8_t> AP33772S::tryReadSystem()
+{
+    return tryReadU8(CMD_SYSTEM);
 }
 
 int AP33772S::currentMap(const uint32_t current_ma) const noexcept

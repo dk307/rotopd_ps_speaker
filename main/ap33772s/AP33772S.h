@@ -197,6 +197,7 @@ public:
     [[nodiscard]] std::optional<uint8_t> tryReadConfig();
     [[nodiscard]] std::optional<uint8_t> tryReadPdConfig();
     [[nodiscard]] std::optional<uint8_t> tryReadOpMode();
+    [[nodiscard]] std::optional<uint8_t> tryReadSystem();
 
     // Measurement queries (std::optional differentiates I2C failure from 0 reading)
     [[nodiscard]] std::optional<int> tryReadTemp();
@@ -215,14 +216,19 @@ public:
     [[nodiscard]] int readVSELMIN();
     [[nodiscard]] bool setVSELMIN(uint32_t voltage_mv);
 
+    [[nodiscard]] std::optional<int> tryReadUVPTHR();
     [[nodiscard]] int readUVPTHR();
     [[nodiscard]] bool setUVPTHR(uint32_t percent);
+    [[nodiscard]] std::optional<int> tryReadOVPTHR();
     [[nodiscard]] int readOVPTHR();
     [[nodiscard]] bool setOVPTHR(uint32_t offset_mv);
+    [[nodiscard]] std::optional<int> tryReadOCPTHR();
     [[nodiscard]] int readOCPTHR();
     [[nodiscard]] bool setOCPTHR(uint32_t current_ma);
+    [[nodiscard]] std::optional<int> tryReadOTPTHR();
     [[nodiscard]] int readOTPTHR();
     [[nodiscard]] bool setOTPTHR(uint32_t temp_c);
+    [[nodiscard]] std::optional<int> tryReadDRTHR();
     [[nodiscard]] int readDRTHR();
     [[nodiscard]] bool setDRTHR(uint32_t temp_c);
 
@@ -240,7 +246,7 @@ public:
     [[nodiscard]] uint8_t readMsgResult();
     [[nodiscard]] bool refreshAVS();
     [[nodiscard]] bool refreshPPS();
-    void clearActiveApdo() noexcept { _active_avs_rdo.store(0); _active_pps_rdo.store(0); }
+    void clearActiveApdo() noexcept;
     [[nodiscard]] bool isPPSActive() const noexcept { return _active_pps_rdo.load() != 0; }
     [[nodiscard]] bool isAVSActive() const noexcept { return _active_avs_rdo.load() != 0; }
 
@@ -281,6 +287,7 @@ private:
     [[nodiscard]] std::optional<uint8_t> tryReadU8(uint8_t cmdAddr);
     [[nodiscard]] std::optional<uint16_t> tryReadU16(uint8_t cmdAddr);
     [[nodiscard]] bool modifyRegisterBits(uint8_t cmdAddr, uint8_t set_mask, uint8_t clear_mask);
+    [[nodiscard]] bool sendPdoRequest(int pdoIndex, uint32_t target_voltage_mv, uint32_t max_current_ma, uint32_t v_step_mv);
 
     TwoWire *_i2cPort = &Wire;
 

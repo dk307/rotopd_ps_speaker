@@ -152,6 +152,11 @@ esp_err_t RotoPDController::begin()
         ESP_LOGE(TAG, "Failed to command initial VOUT OFF (CMD_SYSTEM=0x11)!");
         return ESP_FAIL;
     }
+    if (const auto sys_rb = _pd.tryReadSystem(); !sys_rb.has_value() || ((*sys_rb & 0x11u) != 0x11u)) {
+        ESP_LOGE(TAG, "CMD_SYSTEM readback verification failed (0x%02X) — VOUT OFF not confirmed!",
+                 sys_rb.value_or(0));
+        return ESP_FAIL;
+    }
     _output_enabled.store(false);
     ESP_LOGI(TAG, "Startup safety: VOUT switched OFF (CMD_SYSTEM=0x11, elapsed %lu ms).",
              static_cast<unsigned long>(pdTICKS_TO_MS(xTaskGetTickCount() - start_tick)));
@@ -189,10 +194,12 @@ esp_err_t RotoPDController::begin()
         ESP_LOGE(TAG, "Failed to program silicon OVPTHR/OTPTHR thresholds!");
         return ESP_FAIL;
     }
-    const int ovp_rb = _pd.readOVPTHR();
-    const int otp_rb = _pd.readOTPTHR();
-    if (ovp_rb != static_cast<int>(kCalibratedOvpOffsetMv) || otp_rb != static_cast<int>(kSafeOtpCeilingC)) {
-        ESP_LOGE(TAG, "Threshold readback verification failed (OVPTHR=%d mV, OTPTHR=%d C)!", ovp_rb, otp_rb);
+    const auto ovp_rb = _pd.tryReadOVPTHR();
+    const auto otp_rb = _pd.tryReadOTPTHR();
+    if (!ovp_rb.has_value() || *ovp_rb != static_cast<int>(kCalibratedOvpOffsetMv) ||
+        !otp_rb.has_value() || *otp_rb != static_cast<int>(kSafeOtpCeilingC)) {
+        ESP_LOGE(TAG, "Threshold readback verification failed (OVPTHR=%d mV, OTPTHR=%d C)!",
+                 ovp_rb.value_or(-1), otp_rb.value_or(-1));
         return ESP_FAIL;
     }
 
@@ -492,8 +499,11 @@ bool RotoPDController::serviceStatusRegister()
     const bool uvp_fault  = ((status & UVP_MSK) != 0) && _output_enabled.load();
     if (hard_fault || uvp_fault) {
         _fault_active.store(true);
-        (void)_pd.setOutput(0);
-        _output_enabled.store(false);
+        if (_pd.setOutput(0)) {
+            _output_enabled.store(false);
+        } else {
+            ESP_LOGE(TAG, "CRITICAL: Failed to isolate VOUT over I2C during hardware fault!");
+        }
 
         if (status & OCP_MSK) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Current Protection (OCP) tripped! VOUT turned OFF.");
         if (status & OVP_MSK) ESP_LOGE(TAG, "HARDWARE FAULT: Over-Voltage Protection (OVP) tripped! VOUT turned OFF.");
@@ -535,10 +545,12 @@ void RotoPDController::safetyTaskLoop()
     ESP_LOGI(TAG, "Safety Task active on Core %d (Priority %d)",
              xPortGetCoreID(), uxTaskPriorityGet(nullptr));
 
-    constexpr uint32_t kMaxConsecutiveIrqDrains = 8;
-    constexpr uint32_t kPpsKeepaliveMs          = 3'000;
-    constexpr uint32_t kI2cFailureBackoffMs     = 100;
+    constexpr uint32_t kMaxConsecutiveIrqDrains      = 8;
+    constexpr uint32_t kMaxConsecutiveKeepaliveFails = 3;
+    constexpr uint32_t kPpsKeepaliveMs               = 3'000;
+    constexpr uint32_t kI2cFailureBackoffMs          = 100;
     TickType_t last_keepalive_tick = xTaskGetTickCount();
+    uint32_t consecutive_keepalive_fails = 0;
     bool keepalive_armed = false;
 
     while (_running.load(std::memory_order_acquire)) {
@@ -600,7 +612,26 @@ void RotoPDController::safetyTaskLoop()
             const TickType_t interval = pdMS_TO_TICKS(avs_after ? _config.keepalive_ms : kPpsKeepaliveMs);
             if ((now - last_keepalive_tick) >= interval) {
                 last_keepalive_tick = now;
-                (void)(avs_after ? _pd.refreshAVS() : _pd.refreshPPS());
+                const bool refreshed = avs_after ? _pd.refreshAVS() : _pd.refreshPPS();
+                if (refreshed) {
+                    consecutive_keepalive_fails = 0;
+                } else {
+                    ++consecutive_keepalive_fails;
+                    ESP_LOGE(TAG, "Keep-alive refresh failed (%lu/%lu)!",
+                             static_cast<unsigned long>(consecutive_keepalive_fails),
+                             static_cast<unsigned long>(kMaxConsecutiveKeepaliveFails));
+                    if (consecutive_keepalive_fails >= kMaxConsecutiveKeepaliveFails) {
+                        _pd.clearActiveApdo();
+                        _avs_active.store(false);
+                        _fault_active.store(true);
+                        if (_pd.setOutput(0)) {
+                            _output_enabled.store(false);
+                        }
+                        if (TaskHandle_t h = _app_task_handle.load(std::memory_order_acquire); h != nullptr) {
+                            xTaskNotify(h, std::to_underlying(RotoEvent::Fault), eSetBits);
+                        }
+                    }
+                }
             }
         }
     }
@@ -644,7 +675,8 @@ void RotoPDController::appTaskLoop()
     constexpr uint32_t kAppWaitMask =
         std::to_underlying(RotoEvent::NewPdo) |
         std::to_underlying(RotoEvent::Fault) |
-        std::to_underlying(RotoEvent::Shutdown);
+        std::to_underlying(RotoEvent::Shutdown) |
+        std::to_underlying(RotoEvent::Ready); // Consume any latched Ready to prevent busy-spin
     uint32_t consecutive_i2c_failures = 0;
 
     while (_running.load(std::memory_order_acquire)) {

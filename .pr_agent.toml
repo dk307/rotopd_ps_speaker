@@ -4,7 +4,7 @@ fallback_models = []
 max_model_tokens = 512000
 custom_model_max_tokens = 512000
 enable_large_pr_handling = true
-repo_context_files = ["AGENTS.md", "README.md", "ROTOPD_150W_PLAN.md"]
+repo_context_files = ["AGENTS.md", "README.md", "docs/ROTOPD_150W_PLAN.md"]
 repo_context_max_lines = 10000
 repo_context_from_default_branch = false
 
