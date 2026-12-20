@@ -221,14 +221,15 @@ static void test_wire_transient_failure_recovers_bus(void) {
     TEST_ASSERT_EQUAL_INT(1, mock.busResetCount());
 }
 
-static void test_wire_no_retry_fails_without_recovery(void) {
+static void test_wire_no_retry_resets_bus_without_retrying(void) {
     auto &mock = Ap33772sMock::instance();
     mock.setFailNextReceive(1);
 
     std::array<uint8_t, 1> tx{CMD_TEMP};
     std::array<uint8_t, 1> rx{0};
     TEST_ASSERT_FALSE(mockWire().writeRead(AP33772S_ADDRESS, tx, rx, false));
-    // allow_retry=false skips the second I2C attempt (only 1 receive executed)
+    // allow_retry=false still resets the wedged bus once, while skipping the second I2C attempt
+    TEST_ASSERT_EQUAL_INT(1, mock.busResetCount());
     TEST_ASSERT_EQUAL_INT(1, mock.receiveCount());
 }
 
@@ -862,8 +863,10 @@ static void test_controller_begin_failure_paths(void) {
         TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, ctrl.begin());
     }
 
-    // Readback mismatches fail closed
-    const std::array<uint8_t, 5> bad_regs{CMD_SYSTEM, CMD_VSELMIN, CMD_PDCONFIG, CMD_CONFIG, CMD_MASK};
+    // Readback mismatches fail closed (including OVPTHR and OTPTHR calibration)
+    const std::array<uint8_t, 7> bad_regs{
+        CMD_SYSTEM, CMD_VSELMIN, CMD_PDCONFIG, CMD_OVPTHR, CMD_OTPTHR, CMD_CONFIG, CMD_MASK
+    };
     for (const uint8_t reg : bad_regs) {
         mock.reset();
         mock.setIgnoreWriteReg(reg);
@@ -937,7 +940,7 @@ extern "C" void app_main(void) {
     RUN_TEST(test_ap33772s_adc_and_status_clear_on_read);
 
     RUN_TEST(test_wire_transient_failure_recovers_bus);
-    RUN_TEST(test_wire_no_retry_fails_without_recovery);
+    RUN_TEST(test_wire_no_retry_resets_bus_without_retrying);
 
     RUN_TEST(test_negotiator_candidate_ranking_and_tiebreak);
     RUN_TEST(test_negotiator_9v_margin_and_uvp_rejection);
