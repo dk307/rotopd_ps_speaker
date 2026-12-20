@@ -1,0 +1,39 @@
+#include "esp_log.h"
+#include "EspRadio.h"
+#include "RotoPDController.h"
+
+static const char *TAG = "MAIN";
+
+// =============================================================================
+// Application Entry Point
+// =============================================================================
+extern "C" void app_main(void)
+{
+    ESP_LOGI(TAG, "CentyLab RotoPD 150W USB-PD 3.1 Controller");
+
+    // 1. Platform hardware initialization: Disable wireless radio peripherals (SRP)
+    EspRadio::disableAll();
+
+    // 2. Bus hardware initialization: Initialize shared TwoWire I2C bus
+    // This bus is shared between RotoPD (0x52) and future peripherals (e.g. screen at 0x3C)
+    ESP_LOGI(TAG, "Initializing shared TwoWire I2C bus (SDA=GPIO%d, SCL=GPIO%d @ %d Hz)...",
+             ROTOPD_I2C_SDA_GPIO, ROTOPD_I2C_SCL_GPIO, ROTOPD_I2C_FREQ_HZ);
+    if (!Wire.begin(ROTOPD_I2C_SDA_GPIO, ROTOPD_I2C_SCL_GPIO, ROTOPD_I2C_FREQ_HZ)) {
+        ESP_LOGE(TAG, "Failed to initialize shared TwoWire I2C bus!");
+        return;
+    }
+
+    // 3. Peripheral controller initialization: Start RotoPD controller on shared bus
+    const RotoPDConfig config;
+
+    // Static instance ensures lifetime persists for FreeRTOS tasks
+    static RotoPDController controller(Wire, config);
+
+    const esp_err_t err = controller.begin();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start RotoPD Controller: %s", esp_err_to_name(err));
+        return;
+    }
+
+    ESP_LOGI(TAG, "RotoPD Controller started successfully.");
+}
