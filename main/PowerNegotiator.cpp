@@ -352,10 +352,6 @@ bool PowerNegotiator::attemptCandidate(
         tx_ok = _pd.setFixPDO(entry.index, req_ma);
     } else if (entry.is_epr) {
         tx_ok = _pd.setAVSPDO(entry.index, req_mv, req_ma);
-        if (tx_ok) {
-            // Arm keep-alive immediately so 350 ms refreshes run during up-to-1250 ms EPR transitions
-            avs_active.store(true);
-        }
     } else {
         avs_active.store(false);
         tx_ok = _pd.setPPSPDO(entry.index, req_mv, req_ma);

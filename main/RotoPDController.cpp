@@ -677,9 +677,6 @@ void RotoPDController::safetyTaskLoop()
             const TickType_t interval = pdMS_TO_TICKS(avs ? _config.keepalive_ms : kPpsKeepaliveMs);
             const TickType_t elapsed  = xTaskGetTickCount() - last_keepalive_tick;
             wait_ticks = (elapsed >= interval) ? 0 : (interval - elapsed);
-        } else if (_negotiation_in_progress.load()) {
-            // Wake periodically during EPR negotiation so newly armed AVS keep-alive fires on time
-            wait_ticks = pdMS_TO_TICKS(_config.keepalive_ms);
         }
 
         uint32_t events = 0;
