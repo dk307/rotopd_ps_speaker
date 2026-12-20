@@ -14,8 +14,11 @@ void EspRadio::disableAll() noexcept
     //    MUST preserve non-modem bits in SYSTEM_WIFI_CLK_EN_REG:
     //    - SYSTEM_WIFI_CLK_I2C_CLK_EN (BIT 5): internal REGI2C clock used by PLL/XTAL freq switching
     //    - SYSTEM_WIFI_CLK_RNG_EN     (BIT 15): hardware RNG
+    constexpr uint32_t kPreserveClockMask =
+        SYSTEM_WIFI_CLK_I2C_CLK_EN | SYSTEM_WIFI_CLK_RNG_EN;
     constexpr uint32_t kWifiBtClockMask =
-        SYSTEM_WIFI_CLK_WIFI_BT_COMMON_M | SYSTEM_BT_BASEBAND_EN | SYSTEM_BT_LC_EN;
+        (SYSTEM_WIFI_CLK_WIFI_BT_COMMON_M | SYSTEM_BT_BASEBAND_EN | SYSTEM_BT_LC_EN) &
+        ~kPreserveClockMask;
     CLEAR_PERI_REG_MASK(SYSTEM_WIFI_CLK_EN_REG, kWifiBtClockMask);
 
     // 2. Hold ONLY modem hardware blocks in reset (do NOT write UINT32_MAX to SYSTEM_CORE_RST_EN_REG).

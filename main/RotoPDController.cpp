@@ -167,10 +167,11 @@ esp_err_t RotoPDController::begin()
     }
 
     const auto vselmin_rb = _pd.tryReadVSELMIN();
-    if (!vselmin_rb.has_value() || *vselmin_rb < ROTOPD_MIN_VOLTAGE_MV) {
-        ESP_LOGE(TAG, "VSELMIN readback verification failed (%lu mV < %lu mV)!",
+    if (!vselmin_rb.has_value() || *vselmin_rb < ROTOPD_MIN_VOLTAGE_MV || *vselmin_rb > ROTOPD_MAX_VOLTAGE_MV) {
+        ESP_LOGE(TAG, "VSELMIN readback verification failed (%lu mV outside [%lu mV, %lu mV])!",
                  static_cast<unsigned long>(vselmin_rb.value_or(0)),
-                 static_cast<unsigned long>(ROTOPD_MIN_VOLTAGE_MV));
+                 static_cast<unsigned long>(ROTOPD_MIN_VOLTAGE_MV),
+                 static_cast<unsigned long>(ROTOPD_MAX_VOLTAGE_MV));
         return ESP_FAIL;
     }
 
@@ -332,7 +333,10 @@ void RotoPDController::stop()
     _safety_task_handle.store(nullptr, std::memory_order_release);
     _app_task_handle.store(nullptr, std::memory_order_release);
 
-    (void)setOutput(false);
+    if (!setOutput(false)) {
+        ESP_LOGE(TAG, "Failed to isolate VOUT during stop(); isolation remains pending.");
+        return;
+    }
     ESP_LOGI(TAG, "RotoPD Controller stopped safely.");
 }
 
@@ -397,6 +401,20 @@ bool RotoPDController::setOutput(const bool enable)
         if (!_pd.setOutput(1)) {
             ESP_LOGE(TAG, "Driver refused to enable VOUT switch.");
             return false;
+        }
+        // Immediately check if Core 0 latched a fault while the ON transaction was in flight
+        {
+            std::lock_guard<std::mutex> lock(_output_state_mutex);
+            if (_fault_active.load() || _isolation_pending.load()) {
+                if (_pd.setOutput(0)) {
+                    _output_enabled.store(false);
+                    _isolation_pending.store(false);
+                } else {
+                    _isolation_pending.store(true);
+                }
+                ESP_LOGE(TAG, "Aborting VOUT enable: fault latched concurrently with ON command!");
+                return false;
+            }
         }
 
         // Verify live output voltage immediately first (0 ms mandatory sleep), polling only if still ramping
@@ -797,7 +815,9 @@ void RotoPDController::appTaskLoop()
                         }
                     } else if (_output_enabled.load()) {
                         ESP_LOGE(TAG, "Runtime re-negotiation failed! Isolating VOUT for safety.");
-                        (void)setOutput(false);
+                        if (!setOutput(false)) {
+                            latchFaultAndIsolate();
+                        }
                     }
                 }
             }

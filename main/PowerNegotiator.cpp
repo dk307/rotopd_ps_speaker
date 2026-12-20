@@ -93,6 +93,9 @@ bool PowerNegotiator::waitForContractSettling(
     uint32_t attempt = 0;
 
     while (true) {
+        if (esp_task_wdt_status(nullptr) == ESP_OK) {
+            (void)esp_task_wdt_reset();
+        }
         if (fault_active.load() || (shutdown_requested != nullptr && shutdown_requested->load())) {
             ESP_LOGE(TAG, "Aborting contract settling: fault or shutdown active.");
             return false;
@@ -260,11 +263,9 @@ CandidateList PowerNegotiator::buildCandidateList() const noexcept
         if (achievable_mv >= floor_mv && achievable_mv <= ceiling_mv &&
             achievable_mv >= entry.min_mv && list.count < list.items.size()) {
             const uint32_t safe_ma = calculateSafeCurrent(achievable_mv, entry.max_ma);
-            // AP33772S Bin 0 encodes 1'000 mA minimum; reject candidates whose min request exceeds ceilings
+            // AP33772S Bin 0 encodes 1'000 mA minimum; safe_ma already enforces max_current_ma and max_power_w
             constexpr uint32_t kMinRepresentableCurrentMa = 1'000u;
-            const uint32_t power_limit_ma = (achievable_mv > 0) ? ((_config.max_power_w * 1'000u) / achievable_mv) : 0u;
-            const uint32_t config_limit_ma = std::min(_config.max_current_ma, power_limit_ma);
-            if (safe_ma >= kMinRepresentableCurrentMa && config_limit_ma >= kMinRepresentableCurrentMa) {
+            if (safe_ma >= kMinRepresentableCurrentMa) {
                 list.items[list.count++] = { entry, achievable_mv, safe_ma };
             }
         }
