@@ -70,6 +70,7 @@ void Ap33772sMock::reset() {
         _vreq_raw = 0;
         _ireq_raw = 0;
         _req_msg_raw = 0;
+        _ntc_raw.fill(0);
         _src_pdos.fill(0);
         _active_reg = 0;
         _last_gpio_cfg = {};
@@ -87,6 +88,7 @@ void Ap33772sMock::reset() {
     _tx_count.store(0);
     _rx_count.store(0);
     _fail_tx_remaining.store(0);
+    _fail_write_remaining.store(0);
     _fail_rx_remaining.store(0);
     _fail_probe.store(false);
     _fail_reset.store(false);
@@ -228,6 +230,9 @@ void Ap33772sMock::applyRegisterWrite(uint8_t reg, std::span<const uint8_t> data
         if (reg == CMD_PD_REQMSG && data.size() >= 2) {
             _req_msg_raw = static_cast<uint16_t>(data[0]) | (static_cast<uint16_t>(data[1]) << 8);
             _last_req_msg.store(_req_msg_raw);
+        } else if (reg >= CMD_TR25 && reg <= CMD_TR100 && data.size() >= 2) {
+            _ntc_raw[static_cast<size_t>(reg - CMD_TR25)] =
+                static_cast<uint16_t>(data[0]) | (static_cast<uint16_t>(data[1]) << 8);
         } else {
             for (size_t i = 0; i < data.size(); ++i) {
                 _regs[static_cast<uint8_t>(reg + i)] = data[i];
@@ -273,6 +278,12 @@ void Ap33772sMock::readRegisters(uint8_t reg, std::span<uint8_t> out) {
         out[1] = static_cast<uint8_t>((_req_msg_raw >> 8) & 0xFFu);
         return;
     }
+    if (reg >= CMD_TR25 && reg <= CMD_TR100 && out.size() >= 2) {
+        const uint16_t ntc = _ntc_raw[static_cast<size_t>(reg - CMD_TR25)];
+        out[0] = static_cast<uint8_t>(ntc & 0xFFu);
+        out[1] = static_cast<uint8_t>((ntc >> 8) & 0xFFu);
+        return;
+    }
     for (size_t i = 0; i < out.size(); ++i) {
         const uint8_t addr = static_cast<uint8_t>(reg + i);
         out[i] = _regs[addr];
@@ -305,9 +316,17 @@ esp_err_t Ap33772sMock::handleProbe(i2c_master_bus_handle_t, uint16_t addr, int)
 }
 esp_err_t Ap33772sMock::handleTransmit(i2c_master_dev_handle_t, const uint8_t *buf, size_t size, int) {
     _tx_count.fetch_add(1);
-    if (_fail_tx_remaining.load() > 0) {
-        _fail_tx_remaining.fetch_sub(1);
-        return ESP_ERR_TIMEOUT;
+    int tx_rem = _fail_tx_remaining.load();
+    while (tx_rem > 0) {
+        if (_fail_tx_remaining.compare_exchange_weak(tx_rem, tx_rem - 1)) {
+            return ESP_ERR_TIMEOUT;
+        }
+    }
+    int wr_rem = _fail_write_remaining.load();
+    while (wr_rem > 0) {
+        if (_fail_write_remaining.compare_exchange_weak(wr_rem, wr_rem - 1)) {
+            return ESP_ERR_TIMEOUT;
+        }
     }
     if (size >= 1) {
         _active_reg = buf[0];
@@ -319,9 +338,11 @@ esp_err_t Ap33772sMock::handleTransmit(i2c_master_dev_handle_t, const uint8_t *b
 }
 esp_err_t Ap33772sMock::handleReceive(i2c_master_dev_handle_t, uint8_t *buf, size_t size, int) {
     _rx_count.fetch_add(1);
-    if (_fail_rx_remaining.load() > 0) {
-        _fail_rx_remaining.fetch_sub(1);
-        return ESP_ERR_TIMEOUT;
+    int rx_rem = _fail_rx_remaining.load();
+    while (rx_rem > 0) {
+        if (_fail_rx_remaining.compare_exchange_weak(rx_rem, rx_rem - 1)) {
+            return ESP_ERR_TIMEOUT;
+        }
     }
     readRegisters(_active_reg, std::span<uint8_t>(buf, size));
     return ESP_OK;
@@ -329,9 +350,17 @@ esp_err_t Ap33772sMock::handleReceive(i2c_master_dev_handle_t, uint8_t *buf, siz
 esp_err_t Ap33772sMock::handleTransmitReceive(i2c_master_dev_handle_t, const uint8_t *wbuf, size_t wsize, uint8_t *rbuf, size_t rsize, int) {
     _tx_count.fetch_add(1);
     _rx_count.fetch_add(1);
-    if (_fail_rx_remaining.load() > 0) {
-        _fail_rx_remaining.fetch_sub(1);
-        return ESP_ERR_TIMEOUT;
+    int tx_rem = _fail_tx_remaining.load();
+    while (tx_rem > 0) {
+        if (_fail_tx_remaining.compare_exchange_weak(tx_rem, tx_rem - 1)) {
+            return ESP_ERR_TIMEOUT;
+        }
+    }
+    int rx_rem = _fail_rx_remaining.load();
+    while (rx_rem > 0) {
+        if (_fail_rx_remaining.compare_exchange_weak(rx_rem, rx_rem - 1)) {
+            return ESP_ERR_TIMEOUT;
+        }
     }
     if (wsize >= 1) {
         _active_reg = wbuf[0];

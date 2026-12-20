@@ -655,6 +655,14 @@ static void test_ap33772s_ntc_and_thresholds(void) {
     AP33772S pd(mockWire());
 
     TEST_ASSERT_TRUE(pd.setNTC(10'000, 4'160, 1'928, 973));
+    const std::array<uint16_t, 4> expected_ntc{10'000, 4'160, 1'928, 973};
+    for (size_t i = 0; i < expected_ntc.size(); ++i) {
+        const std::array<uint8_t, 1> cmd{static_cast<uint8_t>(CMD_TR25 + i)};
+        std::array<uint8_t, 2> rx{0, 0};
+        TEST_ASSERT_TRUE(mockWire().writeRead(AP33772S_ADDRESS, cmd, rx, false));
+        const uint16_t val = static_cast<uint16_t>(rx[0]) | (static_cast<uint16_t>(rx[1]) << 8);
+        TEST_ASSERT_EQUAL_UINT16(expected_ntc[i], val);
+    }
 
     TEST_ASSERT_TRUE(pd.setUVPTHR(75));
     TEST_ASSERT_EQUAL_INT(75, pd.tryReadUVPTHR().value_or(-1));
@@ -767,11 +775,13 @@ static void test_controller_telemetry_and_runtime_ovp(void) {
     TEST_ASSERT_EQUAL(ESP_OK, ctrl.begin());
     for (int i = 0; i < 40 && cb_count.load() < 2; ++i) vTaskDelay(pdMS_TO_TICKS(20));
     TEST_ASSERT_GREATER_OR_EQUAL(1, cb_count.load());
+    RotoPDTelemetry copied_t{};
     {
         std::lock_guard<std::mutex> lock(cb_mtx);
-        TEST_ASSERT_EQUAL_UINT32(24'000, last_t.voltage_mv);
-        TEST_ASSERT_EQUAL_INT(38, last_t.temperature_c);
+        copied_t = last_t;
     }
+    TEST_ASSERT_EQUAL_UINT32(24'000, copied_t.voltage_mv);
+    TEST_ASSERT_EQUAL_INT(38, copied_t.temperature_c);
     const RotoPDTelemetry snap = ctrl.getTelemetry();
     TEST_ASSERT_EQUAL_UINT32(24'000, snap.voltage_mv);
     TEST_ASSERT_EQUAL_INT(38, snap.temperature_c);
@@ -900,8 +910,8 @@ static void test_controller_deferred_isolation_and_legacy_wait(void) {
     vTaskDelay(pdMS_TO_TICKS(20));
     mock.setGpioLevel(0);
 
-    // Fail I2C transmit during OCP so isolation is deferred to Core 1
-    mock.setFailNextTransmit(2);
+    // Fail I2C write-only transmit during OCP so CMD_STATUS succeeds but VOUT isolation is deferred to Core 1
+    mock.setFailNextWrite(2);
     mock.raiseInterrupt(std::to_underlying(Ap33772Mask::Ocp));
     for (int i = 0; i < 40 && !ctrl.hasFault(); ++i) vTaskDelay(pdMS_TO_TICKS(15));
     TEST_ASSERT_TRUE(ctrl.hasFault());

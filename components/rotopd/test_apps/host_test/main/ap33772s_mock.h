@@ -71,6 +71,7 @@ public:
     // --- Fault & error injection ---
     void setWriteCallback(WriteCallback cb);
     void setFailNextTransmit(int count) noexcept { _fail_tx_remaining.store(count); }
+    void setFailNextWrite(int count) noexcept { _fail_write_remaining.store(count); }
     void setFailNextReceive(int count) noexcept { _fail_rx_remaining.store(count); }
     void setFailProbe(bool fail) noexcept { _fail_probe.store(fail); }
     void setFailBusReset(bool fail) noexcept { _fail_reset.store(fail); }
@@ -123,6 +124,7 @@ private:
     uint16_t _vreq_raw = 0;
     uint16_t _ireq_raw = 0;
     uint16_t _req_msg_raw = 0;
+    std::array<uint16_t, 4> _ntc_raw{}; // Separate 16-bit registers: CMD_TR25 (0x0C)..CMD_TR100 (0x0F)
     std::array<uint16_t, MAX_PDO_ENTRIES> _src_pdos{};
     uint8_t _active_reg = 0;
 
@@ -130,6 +132,7 @@ private:
     std::atomic<int> _tx_count{0};
     std::atomic<int> _rx_count{0};
     std::atomic<int> _fail_tx_remaining{0};
+    std::atomic<int> _fail_write_remaining{0};
     std::atomic<int> _fail_rx_remaining{0};
     std::atomic<bool> _fail_probe{false};
     std::atomic<bool> _fail_reset{false};
