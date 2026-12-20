@@ -36,6 +36,7 @@ jobs:
           git checkout --detach refs/remotes/origin/target
 
       - name: Build firmware
+        shell: bash
         run: |
           source /opt/esp/idf/export.sh
           idf.py build
