@@ -664,8 +664,9 @@ void RotoPDController::safetyTaskLoop()
         }
 
         // 2. Compute exact sleep duration; reset timer cleanly on inactive -> active edge
-        const bool avs = !_fault_active.load() && _avs_active.load();
-        const bool pps = !_fault_active.load() && !avs && _pd.isPPSActive();
+        const bool allow_ka = !_fault_active.load() && !_negotiation_in_progress.load();
+        const bool avs      = allow_ka && _avs_active.load();
+        const bool pps      = allow_ka && !avs && _pd.isPPSActive();
         const bool active_now = (avs || pps);
         if (active_now && !keepalive_armed) {
             last_keepalive_tick = xTaskGetTickCount();
@@ -694,8 +695,9 @@ void RotoPDController::safetyTaskLoop()
         }
 
         // 4. Arm keep-alive timer cleanly without firing early on ScheduleChanged
-        const bool avs_after = !_fault_active.load() && _avs_active.load();
-        const bool pps_after = !_fault_active.load() && !avs_after && _pd.isPPSActive();
+        const bool allow_ka_after = !_fault_active.load() && !_negotiation_in_progress.load();
+        const bool avs_after      = allow_ka_after && _avs_active.load();
+        const bool pps_after      = allow_ka_after && !avs_after && _pd.isPPSActive();
         if ((avs_after || pps_after) && !keepalive_armed) {
             last_keepalive_tick = xTaskGetTickCount();
             keepalive_armed = true;
