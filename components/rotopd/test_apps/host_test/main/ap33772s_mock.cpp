@@ -74,6 +74,7 @@ Ap33772sMock &Ap33772sMock::instance() noexcept {
 
 void Ap33772sMock::reset() {
     {
+        std::lock_guard<std::mutex> cb_lock(_cb_mutex);
         std::lock_guard<std::mutex> lock(_mutex);
         _regs.fill(0);
         _voltage_raw = 0;
@@ -137,7 +138,8 @@ void Ap33772sMock::installCallbacks() {
 }
 
 void Ap33772sMock::setWriteCallback(WriteCallback cb) {
-    std::lock_guard<std::mutex> lock(_mutex);
+    // Acquire _cb_mutex so replacement waits for any in-flight callback to finish.
+    std::lock_guard<std::mutex> cb_lock(_cb_mutex);
     _on_write = std::move(cb);
 }
 
@@ -231,7 +233,6 @@ void Ap33772sMock::raiseInterrupt(uint8_t status_bits) {
 }
 
 void Ap33772sMock::applyRegisterWrite(uint8_t reg, std::span<const uint8_t> data) {
-    WriteCallback cb_copy;
     {
         std::lock_guard<std::mutex> lock(_mutex);
         if (_ignore_write_reg.load() == static_cast<int>(reg)) {
@@ -252,10 +253,10 @@ void Ap33772sMock::applyRegisterWrite(uint8_t reg, std::span<const uint8_t> data
             _system_write_count.fetch_add(1);
             _last_system_write.store(data[0]);
         }
-        cb_copy = _on_write;
     }
-    if (cb_copy) {
-        cb_copy(reg, data);
+    std::lock_guard<std::mutex> cb_lock(_cb_mutex);
+    if (_on_write) {
+        _on_write(reg, data);
     }
 }
 

@@ -52,6 +52,7 @@ jobs:
         shell: bash
         working-directory: components/rotopd/test_apps/host_test
         run: |
+          set -euo pipefail
           mkdir -p coverage
           cd coverage
           OBJ_ROOT="../build/esp-idf/rotopd/CMakeFiles/__idf_rotopd.dir"

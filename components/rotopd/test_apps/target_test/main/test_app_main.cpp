@@ -38,11 +38,18 @@ void applyColdBootLockoutIfPresent() {
     const bool sys_ok = Wire.writeBytes(AP33772S_ADDRESS, sys_off);
     AP33772S pd(Wire);
     const bool vsel_ok = pd.setVSELMIN(ROTOPD_MIN_VOLTAGE_MV);
-    if (sys_ok && vsel_ok) {
-        ESP_LOGI(TAG, "Cold-boot safety lockout applied: VOUT=OFF (0x11), VSELMIN=%lu mV.",
-                 static_cast<unsigned long>(ROTOPD_MIN_VOLTAGE_MV));
+    const auto sys_rb = pd.tryReadSystem();
+    const auto vsel_rb = pd.tryReadVSELMIN();
+    const bool verified = sys_ok && vsel_ok &&
+                          sys_rb.has_value() && (*sys_rb == kSystemForceVoutOff) &&
+                          vsel_rb.has_value() && (*vsel_rb == ROTOPD_MIN_VOLTAGE_MV);
+    if (verified) {
+        ESP_LOGI(TAG, "Cold-boot safety lockout verified: VOUT=OFF (0x11), VSELMIN=%lu mV.",
+                 static_cast<unsigned long>(*vsel_rb));
     } else {
-        ESP_LOGE(TAG, "Cold-boot lockout incomplete (CMD_SYSTEM=%d, VSELMIN=%d)!", sys_ok, vsel_ok);
+        ESP_LOGE(TAG, "Cold-boot lockout verification failed (CMD_SYSTEM=0x%02X, VSELMIN=%lu mV)! Halting.",
+                 sys_rb.value_or(0xFF), static_cast<unsigned long>(vsel_rb.value_or(0)));
+        abort();
     }
 }
 

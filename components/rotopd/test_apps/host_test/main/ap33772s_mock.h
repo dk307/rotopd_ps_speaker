@@ -117,6 +117,7 @@ private:
     void readRegisters(uint8_t reg, std::span<uint8_t> out);
 
     mutable std::mutex _mutex;
+    mutable std::mutex _cb_mutex; // Serializes callback replacement with in-flight invocation
     std::array<uint8_t, 256> _regs{};
     // AP33772S multi-byte command registers share adjacent command IDs (e.g. 0x11 VOLTAGE, 0x12 CURRENT)
     // and therefore occupy distinct logical storage, not overlapping byte offsets.

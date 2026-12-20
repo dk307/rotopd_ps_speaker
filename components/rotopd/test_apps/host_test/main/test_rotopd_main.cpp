@@ -910,12 +910,21 @@ static void test_controller_deferred_isolation_and_legacy_wait(void) {
     vTaskDelay(pdMS_TO_TICKS(20));
     mock.setGpioLevel(0);
 
+    // Energize VOUT first so deferred isolation is verified against a real ON -> OFF transition
+    mock.setVreqMv(24'000);
+    mock.setVoltageMv(24'000);
+    TEST_ASSERT_TRUE(ctrl.setOutput(true));
+    TEST_ASSERT_TRUE(ctrl.isOutputEnabled());
+    const uint32_t sys_writes_before = mock.systemWriteCount();
+
     // Fail I2C write-only transmit during OCP so CMD_STATUS succeeds but VOUT isolation is deferred to Core 1
     mock.setFailNextWrite(2);
     mock.raiseInterrupt(std::to_underlying(Ap33772Mask::Ocp));
-    for (int i = 0; i < 40 && !ctrl.hasFault(); ++i) vTaskDelay(pdMS_TO_TICKS(15));
+    for (int i = 0; i < 40 && (!ctrl.hasFault() || ctrl.isOutputEnabled()); ++i) vTaskDelay(pdMS_TO_TICKS(15));
     TEST_ASSERT_TRUE(ctrl.hasFault());
     TEST_ASSERT_FALSE(ctrl.isOutputEnabled());
+    TEST_ASSERT_GREATER_THAN_UINT32(sys_writes_before, mock.systemWriteCount());
+    TEST_ASSERT_EQUAL_HEX8(0x11, mock.lastSystemWrite());
 
     ctrl.stop();
 }
