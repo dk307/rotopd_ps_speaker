@@ -94,10 +94,10 @@ The codebase strictly enforces the Single Responsibility Principle across dedica
 | Class | Location | Primary Responsibility |
 | :--- | :--- | :--- |
 | `EspRadio` | [`main/EspRadio.h`](main/EspRadio.h) | Platform hardware radio isolation. Forces power-down of Wi-Fi/BT modems, gates baseband/MAC clocks, and holds modem in reset. |
-| `TwoWire` | [`main/ap33772s/Wire.h`](main/ap33772s/Wire.h) | ESP-IDF `driver/i2c_master.h` driver bridge with recursive FreeRTOS mutex. Shared across all bus devices. |
-| `AP33772S` | [`main/ap33772s/AP33772S.h`](main/ap33772s/AP33772S.h) | Low-level driver for AP33772S. Manages I2C registers, ADC voltage/current readings, and raw PDO parsing. |
-| `PowerNegotiator` | [`main/PowerNegotiator.h`](main/PowerNegotiator.h) | USB-PD 3.1 negotiation engine. Evaluates EPR AVS, Fixed, and PPS PDOs. Target: 24V; Min: 9V; Fallback search. |
-| `RotoPDController`| [`main/RotoPDController.h`](main/RotoPDController.h) | Dual-core FreeRTOS task coordinator (Core 0 safety ISR, Core 1 telemetry), fault latching, atomic state snapshot. |
+| `TwoWire` | [`components/rotopd/ap33772s/Wire.h`](components/rotopd/ap33772s/Wire.h) | ESP-IDF `driver/i2c_master.h` driver bridge with recursive FreeRTOS mutex. Shared across all bus devices. |
+| `AP33772S` | [`components/rotopd/ap33772s/AP33772S.h`](components/rotopd/ap33772s/AP33772S.h) | Low-level driver for AP33772S. Manages I2C registers, ADC voltage/current readings, and raw PDO parsing. |
+| `PowerNegotiator` | [`components/rotopd/PowerNegotiator.h`](components/rotopd/PowerNegotiator.h) | USB-PD 3.1 negotiation engine. Evaluates EPR AVS, Fixed, and PPS PDOs. Target: 24V; Min: 9V; Fallback search. |
+| `RotoPDController`| [`components/rotopd/RotoPDController.h`](components/rotopd/RotoPDController.h) | Dual-core FreeRTOS task coordinator (Core 0 safety ISR, Core 1 telemetry), fault latching, atomic state snapshot. |
 | `app_main` | [`main/main.cpp`](main/main.cpp) | Lean application composition root. Powers down radios, initializes shared `Wire`, and launches controller. |
 
 ### Core Pinning & Task Model
