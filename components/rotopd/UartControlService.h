@@ -82,6 +82,7 @@ private:
     };
 
     static constexpr EventBits_t kTaskExitedBit = (1u << 0);
+    static constexpr uint32_t kTimerCmdTimeoutMs = 50;
 
     UartControlConfig _config;
     UartControlCallbacks _callbacks;
@@ -108,7 +109,11 @@ private:
 
     void taskLoop();
     void onPowerOffTimerFired();
-    void postWakeEvent() noexcept;
+    void postWakeEvent(bool to_front) noexcept;
+    void resetPowerOffStateLocked() noexcept {
+        _power_off_state = PowerOffState::Idle;
+        _power_off_deadline_tick = 0;
+    }
     bool cancelPowerOff(uint32_t timer_timeout_ms);
     void handleCommand(const UartProtocol::UartCommand &cmd);
     void sendFrame(std::span<const char> frame);

@@ -176,7 +176,7 @@ private:
                !_running.load() ||
                _shutdown_requested.load();
     }
-    void tryEnableWithRetry(uint32_t *enable_retry_count = nullptr);
+    void tryEnableWithRetry(uint32_t &enable_retry_count);
     void latchFaultAndIsolate();
     void notifySafetyScheduleChanged() noexcept;
     esp_err_t initGpioInterrupt();

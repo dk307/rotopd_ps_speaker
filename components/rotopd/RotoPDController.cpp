@@ -412,8 +412,11 @@ void RotoPDController::latchFaultAndIsolate()
 
 bool RotoPDController::latchPowerOff()
 {
-    _power_off_latched.store(true);
-    _enable_retry_pending.store(false);
+    {
+        std::lock_guard<std::mutex> lock(_output_state_mutex);
+        _power_off_latched.store(true);
+        _enable_retry_pending.store(false);
+    }
     const bool ok = isolateOutput();
     if (ok) {
         ESP_LOGI(TAG, "Host power-off latched: VOUT isolated and re-enable blocked.");
@@ -766,13 +769,11 @@ void RotoPDController::safetyTaskLoop()
     vTaskDelete(nullptr);
 }
 
-void RotoPDController::tryEnableWithRetry(uint32_t *const enable_retry_count)
+void RotoPDController::tryEnableWithRetry(uint32_t &enable_retry_count)
 {
     if (!setOutput(true) && !isEnergizationBlocked() && _negotiator.getActiveContract().valid) {
         _enable_retry_pending.store(true);
-        if (enable_retry_count != nullptr) {
-            *enable_retry_count = 0;
-        }
+        enable_retry_count = 0;
     }
 }
 
@@ -806,8 +807,9 @@ void RotoPDController::appTaskLoop()
         notifySafetyScheduleChanged();
     }
 
+    uint32_t enable_retry_count       = 0;
     if (negotiated && !isEnergizationBlocked()) {
-        tryEnableWithRetry();
+        tryEnableWithRetry(enable_retry_count);
         if (_enable_retry_pending.load()) {
             ESP_LOGW(TAG, "Initial VOUT enable failed transiently; scheduling bounded retry.");
         }
@@ -825,7 +827,6 @@ void RotoPDController::appTaskLoop()
         std::to_underlying(RotoEvent::Shutdown) |
         std::to_underlying(RotoEvent::Ready); // Consume any latched Ready to prevent busy-spin
     uint32_t consecutive_i2c_failures = 0;
-    uint32_t enable_retry_count       = 0;
     uint32_t boot_nego_retries        = 0;
     uint32_t boot_nego_cooldown       = 1; // telemetry cycles until next retry (1, 2, 4)
     uint32_t boot_nego_backoff        = 1;
@@ -910,7 +911,7 @@ void RotoPDController::appTaskLoop()
                     if (ok && !isEnergizationBlocked()) {
                         boot_nego_retries = 0;
                         if (!_output_enabled.load()) {
-                            tryEnableWithRetry(&enable_retry_count);
+                            tryEnableWithRetry(enable_retry_count);
                         }
                     } else if (_output_enabled.load()) {
                         ESP_LOGE(TAG, "Runtime re-negotiation failed! Isolating VOUT for safety.");
@@ -943,7 +944,7 @@ void RotoPDController::appTaskLoop()
                 _negotiation_in_progress.store(false);
                 notifySafetyScheduleChanged();
                 if (ok && !isEnergizationBlocked()) {
-                    tryEnableWithRetry(&enable_retry_count);
+                    tryEnableWithRetry(enable_retry_count);
                 } else {
                     boot_nego_backoff *= 2u;
                     boot_nego_cooldown = boot_nego_backoff;
