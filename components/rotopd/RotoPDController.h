@@ -93,7 +93,7 @@ public:
      *        Prevents subsequent NEWPDO events or retry paths from re-energizing VOUT
      *        until the controller is restarted. Preserves deferred isolation retries if I2C NACKs.
      */
-    bool latchPowerOff();
+    [[nodiscard]] bool latchPowerOff();
 
     /**
      * @brief Event-driven wait for the AP33772S NEWPDO hardware interrupt.
@@ -169,6 +169,13 @@ private:
 
     [[nodiscard]] bool serviceStatusRegister();
     [[nodiscard]] bool isolateOutput();
+    [[nodiscard]] bool isEnergizationBlocked(bool include_isolation_pending = false) const noexcept {
+        return _fault_active.load() ||
+               _power_off_latched.load() ||
+               (include_isolation_pending && _isolation_pending.load()) ||
+               !_running.load() ||
+               _shutdown_requested.load();
+    }
     void latchFaultAndIsolate();
     void notifySafetyScheduleChanged() noexcept;
     esp_err_t initGpioInterrupt();

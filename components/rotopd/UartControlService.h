@@ -21,6 +21,10 @@
  * @brief Configuration for the dedicated UART1 Raspberry Pi control service.
  */
 struct UartControlConfig {
+    static constexpr int kRxBufferSize   = 512;
+    static constexpr int kTxBufferSize   = 512;
+    static constexpr int kEventQueueSize = 16;
+
     uart_port_t port       = static_cast<uart_port_t>(ROTOPD_UART_PORT_NUM); // UART_NUM_1 (never UART_NUM_0)
     gpio_num_t tx_gpio     = static_cast<gpio_num_t>(ROTOPD_UART_TX_PIN);    // GPIO_NUM_44 (ESP32 TX -> Pi RX)
     gpio_num_t rx_gpio     = static_cast<gpio_num_t>(ROTOPD_UART_RX_PIN);    // GPIO_NUM_35 (ESP32 RX <- Pi TX)
@@ -28,9 +32,9 @@ struct UartControlConfig {
     BaseType_t core_id     = ROTOPD_UART_CORE_ID;       // Core 1
     UBaseType_t task_prio  = ROTOPD_UART_TASK_PRIO;     // 4
     uint32_t stack_size    = ROTOPD_UART_STACK_SIZE;    // 4096
-    int rx_buffer_size     = 512;
-    int tx_buffer_size     = 512;
-    int event_queue_size   = 16;
+    int rx_buffer_size     = kRxBufferSize;
+    int tx_buffer_size     = kTxBufferSize;
+    int event_queue_size   = kEventQueueSize;
 };
 
 /**
@@ -60,10 +64,21 @@ public:
     void stop();
 
     [[nodiscard]] bool isRunning() const noexcept { return _running.load(); }
-    [[nodiscard]] bool isPowerOffArmed() const noexcept { return _power_off_armed.load(); }
-    [[nodiscard]] bool isPowerOffExecuted() const noexcept { return _power_off_executed.load(); }
+    [[nodiscard]] bool isPowerOffArmed() const noexcept {
+        return _power_off_state.load(std::memory_order_acquire) == PowerOffState::Armed;
+    }
+    [[nodiscard]] bool isPowerOffExecuted() const noexcept {
+        return _power_off_state.load(std::memory_order_acquire) == PowerOffState::Executed;
+    }
 
 private:
+    enum class PowerOffState : uint8_t {
+        Idle,
+        Armed,
+        Due,
+        Executed,
+    };
+
     static constexpr EventBits_t kTaskExitedBit = (1u << 0);
 
     UartControlConfig _config;
@@ -82,9 +97,7 @@ private:
     std::atomic<bool> _uart_active{false};
     std::atomic<bool> _pins_isolated{false};
     std::atomic<bool> _shutdown_requested{false};
-    std::atomic<bool> _power_off_armed{false};
-    std::atomic<bool> _power_off_due{false};
-    std::atomic<bool> _power_off_executed{false};
+    std::atomic<PowerOffState> _power_off_state{PowerOffState::Idle};
 
     static void taskTrampoline(void *arg);
     static void timerTrampoline(TimerHandle_t timer);

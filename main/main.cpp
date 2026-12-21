@@ -47,6 +47,7 @@ extern "C" void app_main(void)
     const esp_err_t uart_err = uart_service.begin();
     if (uart_err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start UART Control Service: %s", esp_err_to_name(uart_err));
+        controller.stop();
         return;
     }
 

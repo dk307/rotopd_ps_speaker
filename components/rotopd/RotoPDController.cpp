@@ -426,7 +426,7 @@ bool RotoPDController::latchPowerOff()
 bool RotoPDController::setOutput(const bool enable)
 {
     if (enable) {
-        if (_fault_active.load() || _power_off_latched.load() || !_running.load() || _shutdown_requested.load()) {
+        if (isEnergizationBlocked(/*include_isolation_pending=*/false)) {
             ESP_LOGE(TAG, "Refusing to enable VOUT: fault, power-off latch, shutdown, or stopped state active!");
             return false;
         }
@@ -454,7 +454,7 @@ bool RotoPDController::setOutput(const bool enable)
         // Serialize the final fault/shutdown check and ON write under _output_state_mutex
         {
             std::lock_guard<std::mutex> lock(_output_state_mutex);
-            if (_fault_active.load() || _power_off_latched.load() || _isolation_pending.load() || !_running.load() || _shutdown_requested.load()) {
+            if (isEnergizationBlocked(/*include_isolation_pending=*/true)) {
                 ESP_LOGE(TAG, "Aborting VOUT enable: fault, power-off latch, or shutdown active before ON write!");
                 return false;
             }
@@ -501,7 +501,7 @@ bool RotoPDController::setOutput(const bool enable)
         bool enabled = false;
         {
             std::lock_guard<std::mutex> lock(_output_state_mutex);
-            if (_fault_active.load() || _power_off_latched.load() || _isolation_pending.load() || !_running.load() || _shutdown_requested.load()) {
+            if (isEnergizationBlocked(/*include_isolation_pending=*/true)) {
                 if (_pd.setOutput(0)) {
                     _output_enabled.store(false);
                     _isolation_pending.store(false);
@@ -796,8 +796,8 @@ void RotoPDController::appTaskLoop()
         notifySafetyScheduleChanged();
     }
 
-    if (negotiated && !_fault_active.load() && !_power_off_latched.load()) {
-        if (!setOutput(true) && !_fault_active.load() && !_power_off_latched.load() && _negotiator.getActiveContract().valid) {
+    if (negotiated && !isEnergizationBlocked()) {
+        if (!setOutput(true) && !isEnergizationBlocked() && _negotiator.getActiveContract().valid) {
             ESP_LOGW(TAG, "Initial VOUT enable failed transiently; scheduling bounded retry.");
             _enable_retry_pending.store(true);
         }
@@ -897,10 +897,10 @@ void RotoPDController::appTaskLoop()
                     _negotiation_in_progress.store(false);
                     notifySafetyScheduleChanged();
 
-                    if (ok && !_fault_active.load() && !_power_off_latched.load()) {
+                    if (ok && !isEnergizationBlocked()) {
                         boot_nego_retries = 0;
                         if (!_output_enabled.load()) {
-                            if (!setOutput(true) && !_fault_active.load() && !_power_off_latched.load() && _negotiator.getActiveContract().valid) {
+                            if (!setOutput(true) && !isEnergizationBlocked() && _negotiator.getActiveContract().valid) {
                                 _enable_retry_pending.store(true);
                                 enable_retry_count = 0;
                             }
@@ -918,7 +918,7 @@ void RotoPDController::appTaskLoop()
 
         // Bounded backoff retry if initial negotiation failed transiently on a static wall charger
         if (_pd.getNumPDO() > 0 && !_negotiator.getActiveContract().valid &&
-            !_output_enabled.load() && !_power_off_latched.load() && boot_nego_retries < kMaxBootNegoRetries) {
+            !_output_enabled.load() && !isEnergizationBlocked() && boot_nego_retries < kMaxBootNegoRetries) {
             if (--boot_nego_cooldown == 0) {
                 ++boot_nego_retries;
                 ESP_LOGI(TAG, "Retrying initial USB-PD negotiation (attempt %lu/%lu)...",
@@ -935,8 +935,8 @@ void RotoPDController::appTaskLoop()
                 );
                 _negotiation_in_progress.store(false);
                 notifySafetyScheduleChanged();
-                if (ok && !_fault_active.load() && !_power_off_latched.load()) {
-                    if (!setOutput(true) && !_fault_active.load() && !_power_off_latched.load() && _negotiator.getActiveContract().valid) {
+                if (ok && !isEnergizationBlocked()) {
+                    if (!setOutput(true) && !isEnergizationBlocked() && _negotiator.getActiveContract().valid) {
                         _enable_retry_pending.store(true);
                         enable_retry_count = 0;
                     }
@@ -949,7 +949,7 @@ void RotoPDController::appTaskLoop()
         }
 
         // Bounded retry for transient pre-enable I2C read failure under a valid contract
-        if (_enable_retry_pending.load() && !_output_enabled.load() && !_power_off_latched.load() && _negotiator.getActiveContract().valid) {
+        if (_enable_retry_pending.load() && !_output_enabled.load() && !isEnergizationBlocked() && _negotiator.getActiveContract().valid) {
             if (enable_retry_count < kMaxEnableRetries) {
                 ++enable_retry_count;
                 ESP_LOGI(TAG, "Retrying VOUT enable (attempt %lu/%lu)...",

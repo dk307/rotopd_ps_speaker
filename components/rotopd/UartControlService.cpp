@@ -54,8 +54,8 @@ void UartControlService::postWakeEvent() noexcept
 
 void UartControlService::onPowerOffTimerFired()
 {
-    if (_power_off_armed.exchange(false)) {
-        _power_off_due.store(true);
+    PowerOffState expected = PowerOffState::Armed;
+    if (_power_off_state.compare_exchange_strong(expected, PowerOffState::Due, std::memory_order_acq_rel)) {
         postWakeEvent();
     }
 }
@@ -113,9 +113,7 @@ esp_err_t UartControlService::begin()
     _uart_active.store(true);
     _pins_isolated.store(false);
     _shutdown_requested.store(false);
-    _power_off_armed.store(false);
-    _power_off_due.store(false);
-    _power_off_executed.store(false);
+    _power_off_state.store(PowerOffState::Idle, std::memory_order_release);
     xEventGroupClearBits(_exit_event_group, kTaskExitedBit);
     _running.store(true);
 
@@ -153,7 +151,12 @@ void UartControlService::stop()
         constexpr uint32_t kTimerCmdTimeoutMs = 100;
         (void)xTimerStop(_pwr_off_timer, pdMS_TO_TICKS(kTimerCmdTimeoutMs));
     }
-    _power_off_armed.store(false);
+    PowerOffState state = _power_off_state.load(std::memory_order_acquire);
+    while (state == PowerOffState::Armed || state == PowerOffState::Due) {
+        if (_power_off_state.compare_exchange_weak(state, PowerOffState::Idle, std::memory_order_acq_rel)) {
+            break;
+        }
+    }
     postWakeEvent();
 
     constexpr uint32_t kShutdownWaitTimeoutMs = 500;
@@ -200,16 +203,17 @@ void UartControlService::handleCommand(const UartProtocol::UartCommand &cmd)
         }
 
         case UartProtocol::UartCommandType::PwrOff: {
-            if (_power_off_armed.load() || _power_off_due.load() || _power_off_executed.load()) {
+            PowerOffState expected = PowerOffState::Idle;
+            if (!_power_off_state.compare_exchange_strong(expected, PowerOffState::Armed, std::memory_order_acq_rel)) {
                 tx_len = UartProtocol::formatError(UartProtocol::UartError::Busy, tx_buf);
                 break;
             }
             const TickType_t delay_ticks = pdMS_TO_TICKS(cmd.delay_s * 1'000u);
             constexpr uint32_t kTimerCmdTimeoutMs = 50;
-            _power_off_armed.store(true);
             if (_pwr_off_timer == nullptr ||
                 xTimerChangePeriod(_pwr_off_timer, delay_ticks, pdMS_TO_TICKS(kTimerCmdTimeoutMs)) != pdPASS) {
-                _power_off_armed.store(false);
+                PowerOffState revert = PowerOffState::Armed;
+                (void)_power_off_state.compare_exchange_strong(revert, PowerOffState::Idle, std::memory_order_acq_rel);
                 tx_len = UartProtocol::formatError(UartProtocol::UartError::Busy, tx_buf);
                 break;
             }
@@ -219,15 +223,21 @@ void UartControlService::handleCommand(const UartProtocol::UartCommand &cmd)
         }
 
         case UartProtocol::UartCommandType::PwrAbort: {
-            const bool was_armed = _power_off_armed.exchange(false);
-            // Also clear _power_off_due so an ACKed PWR_ABORT always prevents a pending cut
-            // even if the timer expired while draining this UART_DATA chunk.
-            const bool was_due = _power_off_due.exchange(false);
+            // Atomically cancel either Armed or Due via CAS so an ACKed PWR_ABORT
+            // can never race with timer expiry and still cut power.
+            bool canceled = false;
+            PowerOffState state = _power_off_state.load(std::memory_order_acquire);
+            while (state == PowerOffState::Armed || state == PowerOffState::Due) {
+                if (_power_off_state.compare_exchange_weak(state, PowerOffState::Idle, std::memory_order_acq_rel)) {
+                    canceled = true;
+                    break;
+                }
+            }
             if (_pwr_off_timer != nullptr) {
                 constexpr uint32_t kTimerCmdTimeoutMs = 50;
                 (void)xTimerStop(_pwr_off_timer, pdMS_TO_TICKS(kTimerCmdTimeoutMs));
             }
-            if (was_armed || was_due) {
+            if (canceled) {
                 ESP_LOGI(TAG, "PWR_OFF countdown canceled by host.");
             }
             tx_len = UartProtocol::formatAckPwrAbort(tx_buf);
@@ -276,18 +286,18 @@ void UartControlService::deinitUartAndFloatPins()
 
 void UartControlService::executePowerOffSequence()
 {
-    if (_power_off_executed.exchange(true)) {
+    PowerOffState expected = PowerOffState::Due;
+    if (!_power_off_state.compare_exchange_strong(expected, PowerOffState::Executed, std::memory_order_acq_rel)) {
         return;
     }
-    _power_off_armed.store(false);
     ESP_LOGW(TAG, "PWR_OFF countdown expired! Executing strict isolation sequence.");
 
     // Step 1: De-init UART and configure TX/RX as high-Z inputs (prevents back-powering Pi 4)
     deinitUartAndFloatPins();
 
     // Step 2: Open the 24V power switch (latched off so NEWPDO cannot re-energize)
-    if (_callbacks.power_off) {
-        (void)_callbacks.power_off();
+    if (_callbacks.power_off && !_callbacks.power_off()) {
+        ESP_LOGE(TAG, "Immediate VOUT isolation failed during PWR_OFF; controller keeps isolation pending for retry.");
     }
 }
 
@@ -298,7 +308,7 @@ void UartControlService::taskLoop()
     std::array<char, ROTOPD_UART_MAX_LINE_LEN> tx_buf{};
 
     while (!_shutdown_requested.load(std::memory_order_acquire)) {
-        if (_power_off_due.load(std::memory_order_acquire)) {
+        if (_power_off_state.load(std::memory_order_acquire) == PowerOffState::Due) {
             executePowerOffSequence();
             break;
         }
@@ -315,7 +325,7 @@ void UartControlService::taskLoop()
         if (_shutdown_requested.load(std::memory_order_acquire)) {
             break;
         }
-        if (_power_off_due.load(std::memory_order_acquire)) {
+        if (_power_off_state.load(std::memory_order_acquire) == PowerOffState::Due) {
             executePowerOffSequence();
             break;
         }
@@ -323,7 +333,8 @@ void UartControlService::taskLoop()
         switch (event.type) {
             case UART_DATA: {
                 size_t remaining = event.size;
-                while (remaining > 0 && !_shutdown_requested.load() && !_power_off_due.load()) {
+                while (remaining > 0 && !_shutdown_requested.load() &&
+                       _power_off_state.load(std::memory_order_acquire) != PowerOffState::Due) {
                     const size_t to_read = (remaining < rx_buf.size()) ? remaining : rx_buf.size();
                     const int n = uart_read_bytes(_config.port, rx_buf.data(), to_read, 0);
                     if (n <= 0) {

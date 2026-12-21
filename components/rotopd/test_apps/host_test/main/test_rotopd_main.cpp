@@ -936,16 +936,15 @@ static void test_controller_deferred_isolation_and_legacy_wait(void) {
 // =============================================================================
 // 5. UART Protocol & Host Power-Off Latch Tests
 // =============================================================================
-static std::string feedFrame(UartProtocol::UartLineFramer &framer,
-                             const std::string_view wire,
-                             std::optional<UartProtocol::UartFrameResult> &out_res) {
+static void feedFrame(UartProtocol::UartLineFramer &framer,
+                      const std::string_view wire,
+                      std::optional<UartProtocol::UartFrameResult> &out_res) {
     out_res.reset();
     for (const char ch : wire) {
         if (const auto r = framer.feedByte(static_cast<uint8_t>(ch)); r.has_value()) {
             out_res = r;
         }
     }
-    return std::string{ wire };
 }
 
 static void test_uart_protocol_reference_frames_and_crc(void) {
@@ -987,17 +986,17 @@ static void test_uart_protocol_framer_and_validation(void) {
     std::optional<UartFrameResult> res;
 
     // Noise before '$' and truncated frame restart on second '$'
-    (void)feedFrame(framer, "boot garbage\r\n$PARTIAL$TEL_REQ*30\n", res);
+    feedFrame(framer, "boot garbage\r\n$PARTIAL$TEL_REQ*30\n", res);
     TEST_ASSERT_TRUE(res.has_value());
     TEST_ASSERT_TRUE(res->command.has_value());
     TEST_ASSERT_EQUAL(UartCommandType::TelReq, res->command->type);
 
     // Missing '*XX' trailer -> discarded silently
-    (void)feedFrame(framer, "$TEL_REQ\n$TEL_REQ*3\n$TEL_REQ*3g\n", res);
+    feedFrame(framer, "$TEL_REQ\n$TEL_REQ*3\n$TEL_REQ*3g\n", res);
     TEST_ASSERT_FALSE(res.has_value());
 
     // Valid framing with bad CRC -> BadCrc error
-    (void)feedFrame(framer, "$TEL_REQ*31\n", res);
+    feedFrame(framer, "$TEL_REQ*31\n", res);
     TEST_ASSERT_TRUE(res.has_value());
     TEST_ASSERT_TRUE(res->error.has_value());
     TEST_ASSERT_EQUAL(UartError::BadCrc, *res->error);
@@ -1005,13 +1004,13 @@ static void test_uart_protocol_framer_and_validation(void) {
     // Valid PWR_OFF at bounds (10 and 300)
     std::array<char, ROTOPD_UART_MAX_LINE_LEN> frame{};
     size_t n = formatFrame("PWR_OFF,10,CONFIRM", frame);
-    (void)feedFrame(framer, std::string_view(frame.data(), n), res);
+    feedFrame(framer, std::string_view(frame.data(), n), res);
     TEST_ASSERT_TRUE(res.has_value() && res->command.has_value());
     TEST_ASSERT_EQUAL(UartCommandType::PwrOff, res->command->type);
     TEST_ASSERT_EQUAL_UINT32(10, res->command->delay_s);
 
     n = formatFrame("PWR_OFF,300,CONFIRM", frame);
-    (void)feedFrame(framer, std::string_view(frame.data(), n), res);
+    feedFrame(framer, std::string_view(frame.data(), n), res);
     TEST_ASSERT_TRUE(res.has_value() && res->command.has_value());
     TEST_ASSERT_EQUAL_UINT32(300, res->command->delay_s);
 
@@ -1026,19 +1025,19 @@ static void test_uart_protocol_framer_and_validation(void) {
              "PWR_OFF,30.0,CONFIRM",
          }) {
         n = formatFrame(bad, frame);
-        (void)feedFrame(framer, std::string_view(frame.data(), n), res);
+        feedFrame(framer, std::string_view(frame.data(), n), res);
         TEST_ASSERT_TRUE(res.has_value() && res->error.has_value());
         TEST_ASSERT_EQUAL(UartError::BadArg, *res->error);
     }
 
     // Unknown command -> BadCmd
     n = formatFrame("UNKNOWN_CMD", frame);
-    (void)feedFrame(framer, std::string_view(frame.data(), n), res);
+    feedFrame(framer, std::string_view(frame.data(), n), res);
     TEST_ASSERT_TRUE(res.has_value() && res->error.has_value());
     TEST_ASSERT_EQUAL(UartError::BadCmd, *res->error);
 
     // PWR_ABORT
-    (void)feedFrame(framer, "$PWR_ABORT*0B\n", res);
+    feedFrame(framer, "$PWR_ABORT*0B\n", res);
     TEST_ASSERT_TRUE(res.has_value() && res->command.has_value());
     TEST_ASSERT_EQUAL(UartCommandType::PwrAbort, res->command->type);
 
@@ -1046,7 +1045,7 @@ static void test_uart_protocol_framer_and_validation(void) {
     std::string huge = "$";
     huge.append(140, 'A');
     huge += "*00\n$TEL_REQ*30\n";
-    (void)feedFrame(framer, huge, res);
+    feedFrame(framer, huge, res);
     TEST_ASSERT_TRUE(res.has_value() && res->command.has_value());
     TEST_ASSERT_EQUAL(UartCommandType::TelReq, res->command->type);
 }
