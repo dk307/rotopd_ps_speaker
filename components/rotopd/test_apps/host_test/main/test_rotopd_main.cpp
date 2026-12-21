@@ -991,6 +991,12 @@ static void test_uart_protocol_framer_and_validation(void) {
     TEST_ASSERT_TRUE(res->command.has_value());
     TEST_ASSERT_EQUAL(UartCommandType::TelReq, res->command->type);
 
+    // CRLF-terminated frame accepted cleanly
+    feedFrame(framer, "$TEL_REQ*30\r\n", res);
+    TEST_ASSERT_TRUE(res.has_value());
+    TEST_ASSERT_TRUE(res->command.has_value());
+    TEST_ASSERT_EQUAL(UartCommandType::TelReq, res->command->type);
+
     // Missing '*XX' trailer -> discarded silently
     feedFrame(framer, "$TEL_REQ\n$TEL_REQ*3\n$TEL_REQ*3g\n", res);
     TEST_ASSERT_FALSE(res.has_value());

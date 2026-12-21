@@ -769,12 +769,13 @@ void RotoPDController::safetyTaskLoop()
     vTaskDelete(nullptr);
 }
 
-void RotoPDController::tryEnableWithRetry(uint32_t &enable_retry_count)
+bool RotoPDController::tryEnableWithRetry()
 {
     if (!setOutput(true) && !isEnergizationBlocked() && _negotiator.getActiveContract().valid) {
         _enable_retry_pending.store(true);
-        enable_retry_count = 0;
+        return true;
     }
+    return false;
 }
 
 void RotoPDController::appTaskLoop()
@@ -809,8 +810,8 @@ void RotoPDController::appTaskLoop()
 
     uint32_t enable_retry_count       = 0;
     if (negotiated && !isEnergizationBlocked()) {
-        tryEnableWithRetry(enable_retry_count);
-        if (_enable_retry_pending.load()) {
+        if (tryEnableWithRetry()) {
+            enable_retry_count = 0;
             ESP_LOGW(TAG, "Initial VOUT enable failed transiently; scheduling bounded retry.");
         }
     } else {
@@ -911,7 +912,9 @@ void RotoPDController::appTaskLoop()
                     if (ok && !isEnergizationBlocked()) {
                         boot_nego_retries = 0;
                         if (!_output_enabled.load()) {
-                            tryEnableWithRetry(enable_retry_count);
+                            if (tryEnableWithRetry()) {
+                                enable_retry_count = 0;
+                            }
                         }
                     } else if (_output_enabled.load()) {
                         ESP_LOGE(TAG, "Runtime re-negotiation failed! Isolating VOUT for safety.");
@@ -944,7 +947,9 @@ void RotoPDController::appTaskLoop()
                 _negotiation_in_progress.store(false);
                 notifySafetyScheduleChanged();
                 if (ok && !isEnergizationBlocked()) {
-                    tryEnableWithRetry(enable_retry_count);
+                    if (tryEnableWithRetry()) {
+                        enable_retry_count = 0;
+                    }
                 } else {
                     boot_nego_backoff *= 2u;
                     boot_nego_cooldown = boot_nego_backoff;

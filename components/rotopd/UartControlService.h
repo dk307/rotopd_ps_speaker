@@ -8,7 +8,6 @@
 #include "freertos/event_groups.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
-#include "freertos/timers.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "esp_err.h"
@@ -65,24 +64,20 @@ public:
 
     [[nodiscard]] bool isRunning() const noexcept { return _running.load(); }
     [[nodiscard]] bool isPowerOffArmed() const noexcept {
-        std::lock_guard<std::mutex> lock(_state_mutex);
-        return _power_off_state == PowerOffState::Armed;
+        return _power_off_state.load(std::memory_order_acquire) == PowerOffState::Armed;
     }
     [[nodiscard]] bool isPowerOffExecuted() const noexcept {
-        std::lock_guard<std::mutex> lock(_state_mutex);
-        return _power_off_state == PowerOffState::Executed;
+        return _power_off_state.load(std::memory_order_acquire) == PowerOffState::Executed;
     }
 
 private:
     enum class PowerOffState : uint8_t {
         Idle,
         Armed,
-        Due,
         Executed,
     };
 
     static constexpr EventBits_t kTaskExitedBit = (1u << 0);
-    static constexpr uint32_t kTimerCmdTimeoutMs = 50;
 
     UartControlConfig _config;
     UartControlCallbacks _callbacks;
@@ -90,13 +85,11 @@ private:
     UartProtocol::UartLineFramer _framer{};
     mutable std::mutex _queue_mutex;
     QueueHandle_t _uart_queue = nullptr;
-    StaticTimer_t _timer_buf{};
-    TimerHandle_t _pwr_off_timer = nullptr;
     StaticEventGroup_t _exit_event_group_buf{};
     EventGroupHandle_t _exit_event_group = nullptr;
 
-    mutable std::mutex _state_mutex;
-    PowerOffState _power_off_state = PowerOffState::Idle;
+    // Deadline is owned exclusively by taskLoop() — no timer daemon or state mutex needed.
+    std::atomic<PowerOffState> _power_off_state{PowerOffState::Idle};
     TickType_t _power_off_deadline_tick = 0;
 
     std::atomic<bool> _running{false};
@@ -105,16 +98,10 @@ private:
     std::atomic<bool> _shutdown_requested{false};
 
     static void taskTrampoline(void *arg);
-    static void timerTrampoline(TimerHandle_t timer);
 
     void taskLoop();
-    void onPowerOffTimerFired();
-    void postWakeEvent(bool to_front) noexcept;
-    void resetPowerOffStateLocked() noexcept {
-        _power_off_state = PowerOffState::Idle;
-        _power_off_deadline_tick = 0;
-    }
-    bool cancelPowerOff(uint32_t timer_timeout_ms);
+    void postWakeEvent() noexcept;
+    bool cancelPowerOff() noexcept;
     void handleCommand(const UartProtocol::UartCommand &cmd);
     void sendFrame(std::span<const char> frame);
     [[nodiscard]] bool deinitUartAndFloatPins();

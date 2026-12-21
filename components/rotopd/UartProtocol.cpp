@@ -182,6 +182,10 @@ std::optional<UartFrameResult> UartLineFramer::feedByte(const uint8_t byte) noex
         return std::nullopt;
     }
 
+    if (ch == '\r') {
+        return std::nullopt; // Tolerate CRLF-terminated frames
+    }
+
     if (ch == '\n') {
         // Need at least "*XX" (3 bytes) inside buffer before '\n'
         constexpr size_t kCrcTrailerLen = 3;
