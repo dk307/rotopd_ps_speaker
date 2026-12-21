@@ -268,35 +268,7 @@ void UartControlService::taskLoop()
     constexpr size_t kRxChunkSize = 64;
     std::array<uint8_t, kRxChunkSize> rx_buf{};
 
-    while (!_shutdown_requested.load(std::memory_order_acquire)) {
-        if (_uart_queue == nullptr) {
-            break;
-        }
-
-        // Timed queue receive driven directly by _power_off_deadline_tick:
-        // queued UART_DATA (including PWR_ABORT) always drains BEFORE cutting power.
-        TickType_t wait_ticks = portMAX_DELAY;
-        if (_power_off_state.load(std::memory_order_acquire) == PowerOffState::Armed) {
-            const int32_t remaining = static_cast<int32_t>(_power_off_deadline_tick - xTaskGetTickCount());
-            wait_ticks = (remaining > 0) ? static_cast<TickType_t>(remaining) : 0;
-        }
-
-        uart_event_t event{};
-        if (xQueueReceive(_uart_queue, &event, wait_ticks) != pdTRUE) {
-            if (_shutdown_requested.load(std::memory_order_acquire)) {
-                break;
-            }
-            if (_power_off_state.load(std::memory_order_acquire) == PowerOffState::Armed) {
-                executePowerOffSequence();
-                break;
-            }
-            continue;
-        }
-
-        if (_shutdown_requested.load(std::memory_order_acquire)) {
-            break;
-        }
-
+    const auto processEvent = [&](const uart_event_t &event) {
         switch (event.type) {
             case UART_DATA: {
                 size_t remaining = event.size;
@@ -342,6 +314,56 @@ void UartControlService::taskLoop()
             default:
                 break;
         }
+    };
+
+    while (!_shutdown_requested.load(std::memory_order_acquire)) {
+        if (_uart_queue == nullptr) {
+            break;
+        }
+
+        // Timed queue receive driven directly by _power_off_deadline_tick.
+        // At expiry, drain a finite snapshot of already-queued events so a queued
+        // PWR_ABORT is honored while continuous new traffic cannot starve the cut.
+        TickType_t wait_ticks = portMAX_DELAY;
+        if (_power_off_state.load(std::memory_order_acquire) == PowerOffState::Armed) {
+            const int32_t remaining = static_cast<int32_t>(_power_off_deadline_tick - xTaskGetTickCount());
+            if (remaining <= 0) {
+                const UBaseType_t snapshot = uxQueueMessagesWaiting(_uart_queue);
+                for (UBaseType_t i = 0; i < snapshot && !_shutdown_requested.load(std::memory_order_acquire); ++i) {
+                    uart_event_t queued{};
+                    if (xQueueReceive(_uart_queue, &queued, 0) != pdTRUE) {
+                        break;
+                    }
+                    processEvent(queued);
+                    if (_power_off_state.load(std::memory_order_acquire) != PowerOffState::Armed) {
+                        break;
+                    }
+                }
+                if (_shutdown_requested.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if (_power_off_state.load(std::memory_order_acquire) == PowerOffState::Armed) {
+                    executePowerOffSequence();
+                    break;
+                }
+                continue;
+            }
+            wait_ticks = static_cast<TickType_t>(remaining);
+        }
+
+        uart_event_t event{};
+        if (xQueueReceive(_uart_queue, &event, wait_ticks) != pdTRUE) {
+            if (_shutdown_requested.load(std::memory_order_acquire)) {
+                break;
+            }
+            continue;
+        }
+
+        if (_shutdown_requested.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        processEvent(event);
     }
 
     (void)cancelPowerOff();
