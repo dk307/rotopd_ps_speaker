@@ -12,6 +12,7 @@
 #include "AP33772S.h"
 #include "PowerNegotiator.h"
 #include "RotoPDController.h"
+#include "UartProtocol.h"
 #include "Wire.h"
 #include "ap33772s_mock.h"
 
@@ -932,6 +933,167 @@ static void test_controller_deferred_isolation_and_legacy_wait(void) {
     ctrl.stop();
 }
 
+// =============================================================================
+// 5. UART Protocol & Host Power-Off Latch Tests
+// =============================================================================
+static std::string feedFrame(UartProtocol::UartLineFramer &framer,
+                             const std::string_view wire,
+                             std::optional<UartProtocol::UartFrameResult> &out_res) {
+    out_res.reset();
+    for (const char ch : wire) {
+        if (const auto r = framer.feedByte(static_cast<uint8_t>(ch)); r.has_value()) {
+            out_res = r;
+        }
+    }
+    return std::string{ wire };
+}
+
+static void test_uart_protocol_reference_frames_and_crc(void) {
+    using namespace UartProtocol;
+    std::array<char, ROTOPD_UART_MAX_LINE_LEN> buf{};
+
+    const auto checkFrame = [&](const std::string_view payload, const std::string_view expected) {
+        const size_t n = formatFrame(payload, buf);
+        TEST_ASSERT_EQUAL_UINT32(expected.size(), n);
+        TEST_ASSERT_EQUAL_MEMORY(expected.data(), buf.data(), n);
+    };
+
+    checkFrame("TEL_REQ",                    "$TEL_REQ*30\n");
+    checkFrame("TEL,330467,24160,70,1740,28","$TEL,330467,24160,70,1740,28*AB\n");
+    checkFrame("PWR_OFF,30,CONFIRM",         "$PWR_OFF,30,CONFIRM*35\n");
+    checkFrame("ACK,PWR_OFF,30",             "$ACK,PWR_OFF,30*E7\n");
+    checkFrame("PWR_ABORT",                  "$PWR_ABORT*0B\n");
+    checkFrame("ACK,PWR_ABORT",              "$ACK,PWR_ABORT*67\n");
+    checkFrame("ERR,BAD_CRC",                "$ERR,BAD_CRC*7C\n");
+    TEST_ASSERT_EQUAL_HEX8(0x00u, crc8Ccitt({}));
+
+    // Verify dedicated formatters produce identical bytes
+    size_t n = formatTelemetry(330467, 24160, 70, 1740, 28, buf);
+    TEST_ASSERT_EQUAL_MEMORY("$TEL,330467,24160,70,1740,28*AB\n", buf.data(), n);
+
+    n = formatAckPwrOff(30, buf);
+    TEST_ASSERT_EQUAL_MEMORY("$ACK,PWR_OFF,30*E7\n", buf.data(), n);
+
+    n = formatAckPwrAbort(buf);
+    TEST_ASSERT_EQUAL_MEMORY("$ACK,PWR_ABORT*67\n", buf.data(), n);
+
+    n = formatError(UartError::BadCrc, buf);
+    TEST_ASSERT_EQUAL_MEMORY("$ERR,BAD_CRC*7C\n", buf.data(), n);
+}
+
+static void test_uart_protocol_framer_and_validation(void) {
+    using namespace UartProtocol;
+    UartLineFramer framer;
+    std::optional<UartFrameResult> res;
+
+    // Noise before '$' and truncated frame restart on second '$'
+    (void)feedFrame(framer, "boot garbage\r\n$PARTIAL$TEL_REQ*30\n", res);
+    TEST_ASSERT_TRUE(res.has_value());
+    TEST_ASSERT_TRUE(res->command.has_value());
+    TEST_ASSERT_EQUAL(UartCommandType::TelReq, res->command->type);
+
+    // Missing '*XX' trailer -> discarded silently
+    (void)feedFrame(framer, "$TEL_REQ\n$TEL_REQ*3\n$TEL_REQ*3g\n", res);
+    TEST_ASSERT_FALSE(res.has_value());
+
+    // Valid framing with bad CRC -> BadCrc error
+    (void)feedFrame(framer, "$TEL_REQ*31\n", res);
+    TEST_ASSERT_TRUE(res.has_value());
+    TEST_ASSERT_TRUE(res->error.has_value());
+    TEST_ASSERT_EQUAL(UartError::BadCrc, *res->error);
+
+    // Valid PWR_OFF at bounds (10 and 300)
+    std::array<char, ROTOPD_UART_MAX_LINE_LEN> frame{};
+    size_t n = formatFrame("PWR_OFF,10,CONFIRM", frame);
+    (void)feedFrame(framer, std::string_view(frame.data(), n), res);
+    TEST_ASSERT_TRUE(res.has_value() && res->command.has_value());
+    TEST_ASSERT_EQUAL(UartCommandType::PwrOff, res->command->type);
+    TEST_ASSERT_EQUAL_UINT32(10, res->command->delay_s);
+
+    n = formatFrame("PWR_OFF,300,CONFIRM", frame);
+    (void)feedFrame(framer, std::string_view(frame.data(), n), res);
+    TEST_ASSERT_TRUE(res.has_value() && res->command.has_value());
+    TEST_ASSERT_EQUAL_UINT32(300, res->command->delay_s);
+
+    // Invalid PWR_OFF args -> BadArg
+    for (const std::string_view bad : {
+             "PWR_OFF",
+             "PWR_OFF,9,CONFIRM",
+             "PWR_OFF,301,CONFIRM",
+             "PWR_OFF,30",
+             "PWR_OFF,30,NOPE",
+             "PWR_OFF,-30,CONFIRM",
+             "PWR_OFF,30.0,CONFIRM",
+         }) {
+        n = formatFrame(bad, frame);
+        (void)feedFrame(framer, std::string_view(frame.data(), n), res);
+        TEST_ASSERT_TRUE(res.has_value() && res->error.has_value());
+        TEST_ASSERT_EQUAL(UartError::BadArg, *res->error);
+    }
+
+    // Unknown command -> BadCmd
+    n = formatFrame("UNKNOWN_CMD", frame);
+    (void)feedFrame(framer, std::string_view(frame.data(), n), res);
+    TEST_ASSERT_TRUE(res.has_value() && res->error.has_value());
+    TEST_ASSERT_EQUAL(UartError::BadCmd, *res->error);
+
+    // PWR_ABORT
+    (void)feedFrame(framer, "$PWR_ABORT*0B\n", res);
+    TEST_ASSERT_TRUE(res.has_value() && res->command.has_value());
+    TEST_ASSERT_EQUAL(UartCommandType::PwrAbort, res->command->type);
+
+    // Oversized line (> 128 bytes) dropped cleanly; next valid frame succeeds
+    std::string huge = "$";
+    huge.append(140, 'A');
+    huge += "*00\n$TEL_REQ*30\n";
+    (void)feedFrame(framer, huge, res);
+    TEST_ASSERT_TRUE(res.has_value() && res->command.has_value());
+    TEST_ASSERT_EQUAL(UartCommandType::TelReq, res->command->type);
+}
+
+static void test_controller_power_off_latch_blocks_reenable(void) {
+    auto &mock = Ap33772sMock::instance();
+    mock.setPdoRaw(1, makePdo(true, false, 8, 0, 90));  // 9V Fixed
+    mock.setPdoRaw(2, makePdo(true, false, 15, 0, 200)); // 20V @ 5A Fixed
+    mock.setVreqMv(20'000);
+    mock.setVoltageMv(20'000);
+    mock.setIreqMa(5'000);
+    mock.setWriteCallback([&mock](uint8_t reg, std::span<const uint8_t>) {
+        if (reg == CMD_PD_REQMSG) {
+            mock.setMsgResult(1); // Success
+            mock.raiseInterrupt(std::to_underlying(Ap33772Mask::Ready));
+        }
+    });
+
+    RotoPDConfig cfg{};
+    cfg.safety_core_id = tskNO_AFFINITY;
+    cfg.app_core_id = tskNO_AFFINITY;
+    cfg.telemetry_ms = 50;
+    RotoPDController &ctrl = createTestController(mockWire(), cfg);
+    TEST_ASSERT_EQUAL(ESP_OK, ctrl.begin());
+    for (int i = 0; i < 40 && !ctrl.isOutputEnabled(); ++i) vTaskDelay(pdMS_TO_TICKS(10));
+    TEST_ASSERT_TRUE(ctrl.isOutputEnabled());
+
+    // Host requests latched power-off
+    TEST_ASSERT_TRUE(ctrl.latchPowerOff());
+    TEST_ASSERT_TRUE(ctrl.isPowerOffLatched());
+    TEST_ASSERT_FALSE(ctrl.isOutputEnabled());
+    TEST_ASSERT_EQUAL_HEX8(0x11, mock.lastSystemWrite());
+
+    // Manual re-enable must be refused
+    TEST_ASSERT_FALSE(ctrl.setOutput(true));
+    TEST_ASSERT_FALSE(ctrl.isOutputEnabled());
+
+    // A charger NEWPDO upgrade (e.g. 24V) must NOT re-energize VOUT
+    mock.setPdoRaw(3, makePdo(true, false, 15, 0, 240));
+    mock.raiseInterrupt(std::to_underlying(Ap33772Mask::NewPdo));
+    vTaskDelay(pdMS_TO_TICKS(60));
+    TEST_ASSERT_FALSE(ctrl.isOutputEnabled());
+    TEST_ASSERT_EQUAL_HEX8(0x11, mock.lastSystemWrite());
+
+    ctrl.stop();
+}
+
 extern "C" void app_main(void) {
     UNITY_BEGIN();
 
@@ -961,6 +1123,10 @@ extern "C" void app_main(void) {
     RUN_TEST(test_controller_newpdo_upgrade_and_drop);
     RUN_TEST(test_controller_begin_failure_paths);
     RUN_TEST(test_controller_deferred_isolation_and_legacy_wait);
+
+    RUN_TEST(test_uart_protocol_reference_frames_and_crc);
+    RUN_TEST(test_uart_protocol_framer_and_validation);
+    RUN_TEST(test_controller_power_off_latch_blocks_reenable);
 
     const int failures = UNITY_END();
     exit(failures == 0 ? 0 : 1);

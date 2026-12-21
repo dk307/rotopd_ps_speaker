@@ -1,6 +1,7 @@
 #include "esp_log.h"
 #include "EspRadio.h"
 #include "RotoPDController.h"
+#include "UartControlService.h"
 
 static const char *TAG = "MAIN";
 
@@ -32,6 +33,20 @@ extern "C" void app_main(void)
     const esp_err_t err = controller.begin();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start RotoPD Controller: %s", esp_err_to_name(err));
+        return;
+    }
+
+    // 4. Host UART1 control & telemetry service (Raspberry Pi 4)
+    const UartControlConfig uart_config{};
+    UartControlCallbacks uart_callbacks{
+        .get_telemetry = []() { return controller.getTelemetry(); },
+        .get_uptime_ms = []() { return esp_log_timestamp(); },
+        .power_off     = []() { return controller.latchPowerOff(); },
+    };
+    static UartControlService uart_service(uart_config, std::move(uart_callbacks));
+    const esp_err_t uart_err = uart_service.begin();
+    if (uart_err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start UART Control Service: %s", esp_err_to_name(uart_err));
         return;
     }
 

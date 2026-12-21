@@ -50,6 +50,21 @@ inline constexpr uint32_t    ROTOPD_AVS_KEEPALIVE_MS  = 350;
 inline constexpr uint32_t    ROTOPD_TELEMETRY_MS      = 1'000;
 
 // =============================================================================
+// Host UART Telemetry & Power Control Protocol (Raspberry Pi 4)
+// Dedicated UART1 — never share with UART0 log output
+// =============================================================================
+inline constexpr int         ROTOPD_UART_PORT_NUM      = 1;              // UART_NUM_1
+inline constexpr int         ROTOPD_UART_TX_PIN        = 44;             // GPIO_NUM_44 (default U0RXD input on boot; ESP32 TX -> Pi RX)
+inline constexpr int         ROTOPD_UART_RX_PIN        = 35;             // GPIO_NUM_35 (ESP32 RX <- Pi TX; avoid if Octal PSRAM/Flash enabled)
+inline constexpr int         ROTOPD_UART_BAUD_RATE     = 19'200;
+inline constexpr BaseType_t  ROTOPD_UART_CORE_ID       = 1;              // Core 1: below PD app/safety priorities
+inline constexpr UBaseType_t ROTOPD_UART_TASK_PRIO     = 4;
+inline constexpr uint32_t    ROTOPD_UART_STACK_SIZE    = 4'096;
+inline constexpr size_t      ROTOPD_UART_MAX_LINE_LEN  = 128;
+inline constexpr uint32_t    ROTOPD_UART_PWR_OFF_MIN_S = 10;
+inline constexpr uint32_t    ROTOPD_UART_PWR_OFF_MAX_S = 300;
+
+// =============================================================================
 // Inter-Task Real-Time Event Notification Bits (Event-Driven Architecture)
 // Eliminates all arbitrary wait delays in favor of hardware interrupt events
 // =============================================================================

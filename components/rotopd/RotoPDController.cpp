@@ -264,6 +264,7 @@ esp_err_t RotoPDController::begin()
 
     xEventGroupClearBits(_exit_event_group, kSafetyExitedBit | kAppExitedBit);
     _shutdown_requested.store(false);
+    _power_off_latched.store(false);
     _isolation_pending.store(false);
     _enable_retry_pending.store(false);
     _running.store(true);
@@ -409,11 +410,24 @@ void RotoPDController::latchFaultAndIsolate()
     }
 }
 
+bool RotoPDController::latchPowerOff()
+{
+    _power_off_latched.store(true);
+    _enable_retry_pending.store(false);
+    const bool ok = isolateOutput();
+    if (ok) {
+        ESP_LOGI(TAG, "Host power-off latched: VOUT isolated and re-enable blocked.");
+    } else {
+        ESP_LOGE(TAG, "Host power-off latched, but I2C OFF failed; isolation remains pending for retry.");
+    }
+    return ok;
+}
+
 bool RotoPDController::setOutput(const bool enable)
 {
     if (enable) {
-        if (_fault_active.load() || !_running.load() || _shutdown_requested.load()) {
-            ESP_LOGE(TAG, "Refusing to enable VOUT: fault, shutdown, or stopped state active!");
+        if (_fault_active.load() || _power_off_latched.load() || !_running.load() || _shutdown_requested.load()) {
+            ESP_LOGE(TAG, "Refusing to enable VOUT: fault, power-off latch, shutdown, or stopped state active!");
             return false;
         }
 
@@ -440,8 +454,8 @@ bool RotoPDController::setOutput(const bool enable)
         // Serialize the final fault/shutdown check and ON write under _output_state_mutex
         {
             std::lock_guard<std::mutex> lock(_output_state_mutex);
-            if (_fault_active.load() || _isolation_pending.load() || !_running.load() || _shutdown_requested.load()) {
-                ESP_LOGE(TAG, "Aborting VOUT enable: fault or shutdown active before ON write!");
+            if (_fault_active.load() || _power_off_latched.load() || _isolation_pending.load() || !_running.load() || _shutdown_requested.load()) {
+                ESP_LOGE(TAG, "Aborting VOUT enable: fault, power-off latch, or shutdown active before ON write!");
                 return false;
             }
             if (!_pd.setOutput(1)) {
@@ -487,7 +501,7 @@ bool RotoPDController::setOutput(const bool enable)
         bool enabled = false;
         {
             std::lock_guard<std::mutex> lock(_output_state_mutex);
-            if (_fault_active.load() || _isolation_pending.load() || !_running.load() || _shutdown_requested.load()) {
+            if (_fault_active.load() || _power_off_latched.load() || _isolation_pending.load() || !_running.load() || _shutdown_requested.load()) {
                 if (_pd.setOutput(0)) {
                     _output_enabled.store(false);
                     _isolation_pending.store(false);
@@ -782,13 +796,13 @@ void RotoPDController::appTaskLoop()
         notifySafetyScheduleChanged();
     }
 
-    if (negotiated && !_fault_active.load()) {
-        if (!setOutput(true) && !_fault_active.load() && _negotiator.getActiveContract().valid) {
+    if (negotiated && !_fault_active.load() && !_power_off_latched.load()) {
+        if (!setOutput(true) && !_fault_active.load() && !_power_off_latched.load() && _negotiator.getActiveContract().valid) {
             ESP_LOGW(TAG, "Initial VOUT enable failed transiently; scheduling bounded retry.");
             _enable_retry_pending.store(true);
         }
     } else {
-        ESP_LOGW(TAG, "Negotiation incomplete or fault active. VOUT remains OFF.");
+        ESP_LOGW(TAG, "Negotiation incomplete, fault active, or power-off latched. VOUT remains OFF.");
     }
 
     // Telemetry & reactive NEWPDO loop
@@ -883,10 +897,10 @@ void RotoPDController::appTaskLoop()
                     _negotiation_in_progress.store(false);
                     notifySafetyScheduleChanged();
 
-                    if (ok && !_fault_active.load()) {
+                    if (ok && !_fault_active.load() && !_power_off_latched.load()) {
                         boot_nego_retries = 0;
                         if (!_output_enabled.load()) {
-                            if (!setOutput(true) && !_fault_active.load() && _negotiator.getActiveContract().valid) {
+                            if (!setOutput(true) && !_fault_active.load() && !_power_off_latched.load() && _negotiator.getActiveContract().valid) {
                                 _enable_retry_pending.store(true);
                                 enable_retry_count = 0;
                             }
@@ -904,7 +918,7 @@ void RotoPDController::appTaskLoop()
 
         // Bounded backoff retry if initial negotiation failed transiently on a static wall charger
         if (_pd.getNumPDO() > 0 && !_negotiator.getActiveContract().valid &&
-            !_output_enabled.load() && boot_nego_retries < kMaxBootNegoRetries) {
+            !_output_enabled.load() && !_power_off_latched.load() && boot_nego_retries < kMaxBootNegoRetries) {
             if (--boot_nego_cooldown == 0) {
                 ++boot_nego_retries;
                 ESP_LOGI(TAG, "Retrying initial USB-PD negotiation (attempt %lu/%lu)...",
@@ -921,8 +935,8 @@ void RotoPDController::appTaskLoop()
                 );
                 _negotiation_in_progress.store(false);
                 notifySafetyScheduleChanged();
-                if (ok && !_fault_active.load()) {
-                    if (!setOutput(true) && !_fault_active.load() && _negotiator.getActiveContract().valid) {
+                if (ok && !_fault_active.load() && !_power_off_latched.load()) {
+                    if (!setOutput(true) && !_fault_active.load() && !_power_off_latched.load() && _negotiator.getActiveContract().valid) {
                         _enable_retry_pending.store(true);
                         enable_retry_count = 0;
                     }
@@ -935,7 +949,7 @@ void RotoPDController::appTaskLoop()
         }
 
         // Bounded retry for transient pre-enable I2C read failure under a valid contract
-        if (_enable_retry_pending.load() && !_output_enabled.load() && _negotiator.getActiveContract().valid) {
+        if (_enable_retry_pending.load() && !_output_enabled.load() && !_power_off_latched.load() && _negotiator.getActiveContract().valid) {
             if (enable_retry_count < kMaxEnableRetries) {
                 ++enable_retry_count;
                 ESP_LOGI(TAG, "Retrying VOUT enable (attempt %lu/%lu)...",

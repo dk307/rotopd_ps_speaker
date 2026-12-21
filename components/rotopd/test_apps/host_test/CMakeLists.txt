@@ -6,7 +6,7 @@ set(EXTRA_COMPONENT_DIRS
     "${CMAKE_CURRENT_LIST_DIR}/../.."
 )
 
-set(COMPONENTS main rotopd esp_driver_i2c esp_driver_gpio unity cmock freertos log esp_system)
+set(COMPONENTS main rotopd esp_driver_i2c esp_driver_gpio esp_rom unity cmock freertos log esp_system)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(rotopd_host_test)
