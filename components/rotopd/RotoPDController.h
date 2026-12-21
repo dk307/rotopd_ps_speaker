@@ -83,9 +83,17 @@ public:
 
     /**
      * @brief Manually command the back-to-back N-MOSFET power switch ON or OFF.
-     *        Will refuse to turn ON if a fault is active or voltage is outside safe bounds.
+     *        Will refuse to turn ON if a fault is active, host power-off is latched,
+     *        or voltage is outside safe bounds.
      */
     bool setOutput(bool enable);
+
+    /**
+     * @brief Latch host-requested power-off and isolate VOUT.
+     *        Prevents subsequent NEWPDO events or retry paths from re-energizing VOUT
+     *        until the controller is restarted. Preserves deferred isolation retries if I2C NACKs.
+     */
+    [[nodiscard]] bool latchPowerOff();
 
     /**
      * @brief Event-driven wait for the AP33772S NEWPDO hardware interrupt.
@@ -94,6 +102,7 @@ public:
 
     [[nodiscard]] bool isOutputEnabled() const noexcept { return _output_enabled.load(); }
     [[nodiscard]] bool hasFault() const noexcept { return _fault_active.load(); }
+    [[nodiscard]] bool isPowerOffLatched() const noexcept { return _power_off_latched.load(); }
     [[nodiscard]] bool isNegotiationReady() const noexcept { return _negotiation_ready.load(); }
     [[nodiscard]] bool isNewPdoReceived() const noexcept { return _new_pdo_received.load(); }
     [[nodiscard]] bool isAVSActive() const noexcept { return _avs_active.load(); }
@@ -132,6 +141,7 @@ private:
     std::atomic<bool> _running{false};
     std::atomic<bool> _shutdown_requested{false};
     std::atomic<bool> _fault_active{false};
+    std::atomic<bool> _power_off_latched{false};
     std::atomic<bool> _isolation_pending{false};
     std::atomic<bool> _enable_retry_pending{false};
     std::atomic<bool> _negotiation_ready{false};
@@ -159,6 +169,14 @@ private:
 
     [[nodiscard]] bool serviceStatusRegister();
     [[nodiscard]] bool isolateOutput();
+    [[nodiscard]] bool isEnergizationBlocked(bool include_isolation_pending = false) const noexcept {
+        return _fault_active.load() ||
+               _power_off_latched.load() ||
+               (include_isolation_pending && _isolation_pending.load()) ||
+               !_running.load() ||
+               _shutdown_requested.load();
+    }
+    [[nodiscard]] bool tryEnableWithRetry();
     void latchFaultAndIsolate();
     void notifySafetyScheduleChanged() noexcept;
     esp_err_t initGpioInterrupt();
