@@ -56,6 +56,10 @@ inline constexpr uint32_t    ROTOPD_TELEMETRY_MS      = 1'000;
 inline constexpr int         ROTOPD_UART_PORT_NUM      = 1;              // UART_NUM_1
 inline constexpr int         ROTOPD_UART_TX_PIN        = 44;             // GPIO_NUM_44 (default U0RXD input on boot; ESP32 TX -> Pi RX)
 inline constexpr int         ROTOPD_UART_RX_PIN        = 35;             // GPIO_NUM_35 (ESP32 RX <- Pi TX; avoid if Octal PSRAM/Flash enabled)
+#if defined(CONFIG_SPIRAM_MODE_OCTAL) || defined(CONFIG_ESPTOOLPY_OCT_FLASH)
+static_assert(ROTOPD_UART_RX_PIN < 33 || ROTOPD_UART_RX_PIN > 37,
+              "ROTOPD_UART_RX_PIN conflicts with ESP32-S3 Octal Flash/PSRAM pins (GPIO33-37)");
+#endif
 inline constexpr int         ROTOPD_UART_BAUD_RATE     = 19'200;
 inline constexpr BaseType_t  ROTOPD_UART_CORE_ID       = 1;              // Core 1: below PD app/safety priorities
 inline constexpr UBaseType_t ROTOPD_UART_TASK_PRIO     = 4;
