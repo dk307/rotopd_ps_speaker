@@ -766,6 +766,16 @@ void RotoPDController::safetyTaskLoop()
     vTaskDelete(nullptr);
 }
 
+void RotoPDController::tryEnableWithRetry(uint32_t *const enable_retry_count)
+{
+    if (!setOutput(true) && !isEnergizationBlocked() && _negotiator.getActiveContract().valid) {
+        _enable_retry_pending.store(true);
+        if (enable_retry_count != nullptr) {
+            *enable_retry_count = 0;
+        }
+    }
+}
+
 void RotoPDController::appTaskLoop()
 {
     ESP_LOGI(TAG, "Application Task active on Core %d (Priority %d)",
@@ -797,9 +807,9 @@ void RotoPDController::appTaskLoop()
     }
 
     if (negotiated && !isEnergizationBlocked()) {
-        if (!setOutput(true) && !isEnergizationBlocked() && _negotiator.getActiveContract().valid) {
+        tryEnableWithRetry();
+        if (_enable_retry_pending.load()) {
             ESP_LOGW(TAG, "Initial VOUT enable failed transiently; scheduling bounded retry.");
-            _enable_retry_pending.store(true);
         }
     } else {
         ESP_LOGW(TAG, "Negotiation incomplete, fault active, or power-off latched. VOUT remains OFF.");
@@ -900,10 +910,7 @@ void RotoPDController::appTaskLoop()
                     if (ok && !isEnergizationBlocked()) {
                         boot_nego_retries = 0;
                         if (!_output_enabled.load()) {
-                            if (!setOutput(true) && !isEnergizationBlocked() && _negotiator.getActiveContract().valid) {
-                                _enable_retry_pending.store(true);
-                                enable_retry_count = 0;
-                            }
+                            tryEnableWithRetry(&enable_retry_count);
                         }
                     } else if (_output_enabled.load()) {
                         ESP_LOGE(TAG, "Runtime re-negotiation failed! Isolating VOUT for safety.");
@@ -936,10 +943,7 @@ void RotoPDController::appTaskLoop()
                 _negotiation_in_progress.store(false);
                 notifySafetyScheduleChanged();
                 if (ok && !isEnergizationBlocked()) {
-                    if (!setOutput(true) && !isEnergizationBlocked() && _negotiator.getActiveContract().valid) {
-                        _enable_retry_pending.store(true);
-                        enable_retry_count = 0;
-                    }
+                    tryEnableWithRetry(&enable_retry_count);
                 } else {
                     boot_nego_backoff *= 2u;
                     boot_nego_cooldown = boot_nego_backoff;

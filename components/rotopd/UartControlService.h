@@ -65,10 +65,12 @@ public:
 
     [[nodiscard]] bool isRunning() const noexcept { return _running.load(); }
     [[nodiscard]] bool isPowerOffArmed() const noexcept {
-        return _power_off_state.load(std::memory_order_acquire) == PowerOffState::Armed;
+        std::lock_guard<std::mutex> lock(_state_mutex);
+        return _power_off_state == PowerOffState::Armed;
     }
     [[nodiscard]] bool isPowerOffExecuted() const noexcept {
-        return _power_off_state.load(std::memory_order_acquire) == PowerOffState::Executed;
+        std::lock_guard<std::mutex> lock(_state_mutex);
+        return _power_off_state == PowerOffState::Executed;
     }
 
 private:
@@ -91,13 +93,15 @@ private:
     TimerHandle_t _pwr_off_timer = nullptr;
     StaticEventGroup_t _exit_event_group_buf{};
     EventGroupHandle_t _exit_event_group = nullptr;
-    std::atomic<TaskHandle_t> _task_handle{nullptr};
+
+    mutable std::mutex _state_mutex;
+    PowerOffState _power_off_state = PowerOffState::Idle;
+    TickType_t _power_off_deadline_tick = 0;
 
     std::atomic<bool> _running{false};
     std::atomic<bool> _uart_active{false};
     std::atomic<bool> _pins_isolated{false};
     std::atomic<bool> _shutdown_requested{false};
-    std::atomic<PowerOffState> _power_off_state{PowerOffState::Idle};
 
     static void taskTrampoline(void *arg);
     static void timerTrampoline(TimerHandle_t timer);
@@ -105,8 +109,9 @@ private:
     void taskLoop();
     void onPowerOffTimerFired();
     void postWakeEvent() noexcept;
+    bool cancelPowerOff(uint32_t timer_timeout_ms);
     void handleCommand(const UartProtocol::UartCommand &cmd);
     void sendFrame(std::span<const char> frame);
-    void deinitUartAndFloatPins();
+    [[nodiscard]] bool deinitUartAndFloatPins();
     void executePowerOffSequence();
 };

@@ -1,6 +1,7 @@
 #include "UartProtocol.h"
 
 #include <charconv>
+#include <concepts>
 #include <cstring>
 #include "esp_rom_crc.h"
 
@@ -40,8 +41,8 @@ constexpr uint8_t kCrc8Init = 0x00u;
     return value;
 }
 
-template <typename IntT>
-[[nodiscard]] bool appendInt(char *&cursor, char *end, const IntT value) noexcept {
+template <std::integral IntT>
+[[nodiscard]] bool appendField(char *&cursor, char *end, const IntT value) noexcept {
     const auto res = std::to_chars(cursor, end, value, 10);
     if (res.ec != std::errc{}) {
         return false;
@@ -50,13 +51,25 @@ template <typename IntT>
     return true;
 }
 
-[[nodiscard]] bool appendLiteral(char *&cursor, char *end, const std::string_view lit) noexcept {
+[[nodiscard]] bool appendField(char *&cursor, char *end, const std::string_view lit) noexcept {
     if (static_cast<size_t>(end - cursor) < lit.size()) {
         return false;
     }
     std::memcpy(cursor, lit.data(), lit.size());
     cursor += lit.size();
     return true;
+}
+
+template <typename... Args>
+[[nodiscard]] size_t formatPayloadFrame(const std::span<char> out, const Args... fields) noexcept {
+    std::array<char, ROTOPD_UART_MAX_LINE_LEN> payload{};
+    char *cursor = payload.data();
+    char *end = payload.data() + payload.size();
+    if (!(appendField(cursor, end, fields) && ...)) {
+        return 0;
+    }
+    const std::string_view view{ payload.data(), static_cast<size_t>(cursor - payload.data()) };
+    return formatFrame(view, out);
 }
 
 } // namespace
@@ -140,39 +153,11 @@ size_t formatTelemetry(const uint32_t ms,
                        const int32_t pwr_mw,
                        const int16_t temp_c,
                        const std::span<char> out) noexcept {
-    std::array<char, ROTOPD_UART_MAX_LINE_LEN> payload{};
-    char *cursor = payload.data();
-    char *end = payload.data() + payload.size();
-
-    if (!appendLiteral(cursor, end, "TEL,") ||
-        !appendInt(cursor, end, ms) ||
-        !appendLiteral(cursor, end, ",") ||
-        !appendInt(cursor, end, vbus_mv) ||
-        !appendLiteral(cursor, end, ",") ||
-        !appendInt(cursor, end, load_ma) ||
-        !appendLiteral(cursor, end, ",") ||
-        !appendInt(cursor, end, pwr_mw) ||
-        !appendLiteral(cursor, end, ",") ||
-        !appendInt(cursor, end, temp_c)) {
-        return 0;
-    }
-
-    const std::string_view view{ payload.data(), static_cast<size_t>(cursor - payload.data()) };
-    return formatFrame(view, out);
+    return formatPayloadFrame(out, "TEL,", ms, ",", vbus_mv, ",", load_ma, ",", pwr_mw, ",", temp_c);
 }
 
 size_t formatAckPwrOff(const uint32_t delay_s, const std::span<char> out) noexcept {
-    std::array<char, ROTOPD_UART_MAX_LINE_LEN> payload{};
-    char *cursor = payload.data();
-    char *end = payload.data() + payload.size();
-
-    if (!appendLiteral(cursor, end, "ACK,PWR_OFF,") ||
-        !appendInt(cursor, end, delay_s)) {
-        return 0;
-    }
-
-    const std::string_view view{ payload.data(), static_cast<size_t>(cursor - payload.data()) };
-    return formatFrame(view, out);
+    return formatPayloadFrame(out, "ACK,PWR_OFF,", delay_s);
 }
 
 size_t formatAckPwrAbort(const std::span<char> out) noexcept {
@@ -180,17 +165,7 @@ size_t formatAckPwrAbort(const std::span<char> out) noexcept {
 }
 
 size_t formatError(const UartError err, const std::span<char> out) noexcept {
-    std::array<char, ROTOPD_UART_MAX_LINE_LEN> payload{};
-    char *cursor = payload.data();
-    char *end = payload.data() + payload.size();
-
-    if (!appendLiteral(cursor, end, "ERR,") ||
-        !appendLiteral(cursor, end, errorToString(err))) {
-        return 0;
-    }
-
-    const std::string_view view{ payload.data(), static_cast<size_t>(cursor - payload.data()) };
-    return formatFrame(view, out);
+    return formatPayloadFrame(out, "ERR,", errorToString(err));
 }
 
 std::optional<UartFrameResult> UartLineFramer::feedByte(const uint8_t byte) noexcept {
