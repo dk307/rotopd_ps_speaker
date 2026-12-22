@@ -65,8 +65,10 @@ inline constexpr BaseType_t  ROTOPD_UART_CORE_ID       = 1;              // Core
 inline constexpr UBaseType_t ROTOPD_UART_TASK_PRIO     = 4;
 inline constexpr uint32_t    ROTOPD_UART_STACK_SIZE    = 4'096;
 inline constexpr size_t      ROTOPD_UART_MAX_LINE_LEN  = 128;
-inline constexpr uint32_t    ROTOPD_UART_PWR_OFF_MIN_S = 10;
-inline constexpr uint32_t    ROTOPD_UART_PWR_OFF_MAX_S = 300;
+inline constexpr uint32_t    ROTOPD_UART_PWR_OFF_MIN_S      = 10;
+inline constexpr uint32_t    ROTOPD_UART_PWR_OFF_MAX_S      = 300;
+inline constexpr uint32_t    ROTOPD_UART_PWR_CYCLE_OFF_MIN_S = 1;
+inline constexpr uint32_t    ROTOPD_UART_PWR_CYCLE_OFF_MAX_S = 300;
 
 // =============================================================================
 // Inter-Task Real-Time Event Notification Bits (Event-Driven Architecture)

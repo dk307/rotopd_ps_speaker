@@ -40,9 +40,61 @@ bool UartControlService::cancelPowerOff() noexcept
     if (_power_off_state.load(std::memory_order_acquire) == PowerOffState::Armed) {
         _power_off_state.store(PowerOffState::Idle, std::memory_order_release);
         _power_off_deadline_tick = 0;
+        _power_cycle_off_s = 0;
         return true;
     }
     return false;
+}
+
+esp_err_t UartControlService::initUartHardware()
+{
+    uart_config_t uart_cfg{};
+    uart_cfg.baud_rate = _config.baud_rate;
+    uart_cfg.data_bits = UART_DATA_8_BITS;
+    uart_cfg.parity    = UART_PARITY_DISABLE;
+    uart_cfg.stop_bits = UART_STOP_BITS_1;
+    uart_cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+    uart_cfg.rx_flow_ctrl_thresh = 0;
+    uart_cfg.source_clk = UART_SCLK_DEFAULT;
+
+    QueueHandle_t new_queue = nullptr;
+    esp_err_t err = uart_driver_install(
+        _config.port,
+        _config.rx_buffer_size,
+        _config.tx_buffer_size,
+        _config.event_queue_size,
+        &new_queue,
+        0
+    );
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "uart_driver_install(UART%d) failed: %s", _config.port, esp_err_to_name(err));
+        return err;
+    }
+
+    err = uart_param_config(_config.port, &uart_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "uart_param_config failed: %s", esp_err_to_name(err));
+        (void)uart_driver_delete(_config.port);
+        return err;
+    }
+
+    err = uart_set_pin(_config.port, _config.tx_gpio, _config.rx_gpio, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "uart_set_pin(TX=%d, RX=%d) failed: %s",
+                 _config.tx_gpio, _config.rx_gpio, esp_err_to_name(err));
+        (void)uart_driver_delete(_config.port);
+        (void)deinitUartAndFloatPins();
+        return err;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(_queue_mutex);
+        _uart_queue = new_queue;
+    }
+    _framer.reset();
+    _uart_active.store(true);
+    _pins_isolated.store(false);
+    return ESP_OK;
 }
 
 esp_err_t UartControlService::begin()
@@ -59,53 +111,16 @@ esp_err_t UartControlService::begin()
         return ESP_ERR_INVALID_ARG;
     }
 
-    uart_config_t uart_cfg{};
-    uart_cfg.baud_rate = _config.baud_rate;
-    uart_cfg.data_bits = UART_DATA_8_BITS;
-    uart_cfg.parity    = UART_PARITY_DISABLE;
-    uart_cfg.stop_bits = UART_STOP_BITS_1;
-    uart_cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
-    uart_cfg.rx_flow_ctrl_thresh = 0;
-    uart_cfg.source_clk = UART_SCLK_DEFAULT;
-
-    esp_err_t err = uart_driver_install(
-        _config.port,
-        _config.rx_buffer_size,
-        _config.tx_buffer_size,
-        _config.event_queue_size,
-        &_uart_queue,
-        0
-    );
+    const esp_err_t err = initUartHardware();
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "uart_driver_install(UART%d) failed: %s", _config.port, esp_err_to_name(err));
         return err;
     }
 
-    err = uart_param_config(_config.port, &uart_cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "uart_param_config failed: %s", esp_err_to_name(err));
-        (void)uart_driver_delete(_config.port);
-        _uart_queue = nullptr;
-        return err;
-    }
-
-    err = uart_set_pin(_config.port, _config.tx_gpio, _config.rx_gpio, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "uart_set_pin(TX=%d, RX=%d) failed: %s",
-                 _config.tx_gpio, _config.rx_gpio, esp_err_to_name(err));
-        (void)uart_driver_delete(_config.port);
-        _uart_queue = nullptr;
-        (void)deinitUartAndFloatPins();
-        return err;
-    }
-
-    _framer.reset();
-    _uart_active.store(true);
-    _pins_isolated.store(false);
     _shutdown_requested.store(false);
     _power_off_state.store(PowerOffState::Idle, std::memory_order_release);
     _power_off_deadline_tick = 0;
-    xEventGroupClearBits(_exit_event_group, kTaskExitedBit);
+    _power_cycle_off_s = 0;
+    xEventGroupClearBits(_exit_event_group, kTaskExitedBit | kStopRequestedBit);
     _running.store(true);
 
     const BaseType_t created = xTaskCreatePinnedToCore(
@@ -136,6 +151,7 @@ void UartControlService::stop()
     }
 
     _shutdown_requested.store(true);
+    xEventGroupSetBits(_exit_event_group, kStopRequestedBit);
     postWakeEvent();
 
     constexpr uint32_t kShutdownWaitTimeoutMs = 500;
@@ -187,6 +203,7 @@ void UartControlService::handleCommand(const UartProtocol::UartCommand &cmd)
                 break;
             }
             const TickType_t delay_ticks = pdMS_TO_TICKS(cmd.delay_s * 1'000u);
+            _power_cycle_off_s = 0;
             _power_off_deadline_tick = xTaskGetTickCount() + delay_ticks;
             _power_off_state.store(PowerOffState::Armed, std::memory_order_release);
             ESP_LOGW(TAG, "PWR_OFF armed for %lu s.", static_cast<unsigned long>(cmd.delay_s));
@@ -194,11 +211,59 @@ void UartControlService::handleCommand(const UartProtocol::UartCommand &cmd)
             break;
         }
 
+        case UartProtocol::UartCommandType::PwrCycle: {
+            if (!_callbacks.power_on) {
+                tx_len = UartProtocol::formatError(UartProtocol::UartError::BadCmd, tx_buf);
+                break;
+            }
+            if (_power_off_state.load(std::memory_order_acquire) != PowerOffState::Idle) {
+                tx_len = UartProtocol::formatError(UartProtocol::UartError::Busy, tx_buf);
+                break;
+            }
+            const TickType_t delay_ticks = pdMS_TO_TICKS(cmd.delay_s * 1'000u);
+            _power_cycle_off_s = cmd.off_s;
+            _power_off_deadline_tick = xTaskGetTickCount() + delay_ticks;
+            _power_off_state.store(PowerOffState::Armed, std::memory_order_release);
+            ESP_LOGW(TAG, "PWR_CYCLE armed: cut in %lu s, hold off %lu s.",
+                     static_cast<unsigned long>(cmd.delay_s),
+                     static_cast<unsigned long>(cmd.off_s));
+            tx_len = UartProtocol::formatAckPwrCycle(cmd.delay_s, cmd.off_s, tx_buf);
+            break;
+        }
+
         case UartProtocol::UartCommandType::PwrAbort: {
             if (cancelPowerOff()) {
-                ESP_LOGI(TAG, "PWR_OFF countdown canceled by host.");
+                ESP_LOGI(TAG, "PWR_OFF/PWR_CYCLE countdown canceled by host.");
             }
             tx_len = UartProtocol::formatAckPwrAbort(tx_buf);
+            break;
+        }
+
+        case UartProtocol::UartCommandType::PwrStatus: {
+            const PowerOffState state = _power_off_state.load(std::memory_order_acquire);
+            UartProtocol::PowerOffStatus status = UartProtocol::PowerOffStatus::Idle;
+            uint32_t remaining_ms = 0;
+            switch (state) {
+                case PowerOffState::Idle:
+                    status = UartProtocol::PowerOffStatus::Idle;
+                    break;
+                case PowerOffState::Armed: {
+                    status = UartProtocol::PowerOffStatus::Armed;
+                    const int32_t remaining_ticks =
+                        static_cast<int32_t>(_power_off_deadline_tick - xTaskGetTickCount());
+                    remaining_ms = (remaining_ticks > 0)
+                        ? static_cast<uint32_t>(pdTICKS_TO_MS(remaining_ticks))
+                        : 0u;
+                    break;
+                }
+                case PowerOffState::HoldingOff:
+                    status = UartProtocol::PowerOffStatus::HoldingOff;
+                    break;
+                case PowerOffState::Executed:
+                    status = UartProtocol::PowerOffStatus::Executed;
+                    break;
+            }
+            tx_len = UartProtocol::formatPwrStatus(status, remaining_ms, tx_buf);
             break;
         }
     }
@@ -244,9 +309,12 @@ bool UartControlService::deinitUartAndFloatPins()
     return true;
 }
 
-void UartControlService::executePowerOffSequence()
+bool UartControlService::executePowerOffSequence()
 {
-    ESP_LOGW(TAG, "PWR_OFF countdown expired! Executing strict isolation sequence.");
+    const uint32_t off_s = _power_cycle_off_s;
+    const bool is_cycle = (off_s > 0);
+    ESP_LOGW(TAG, "%s countdown expired! Executing strict isolation sequence.",
+             is_cycle ? "PWR_CYCLE" : "PWR_OFF");
 
     // Step 1: De-init UART and configure TX/RX as high-Z inputs (prevents back-powering Pi 4).
     // Never let a pin-isolation failure skip the safety-critical VOUT cut.
@@ -257,10 +325,53 @@ void UartControlService::executePowerOffSequence()
     // Step 2: Open the 24V power switch (latched off so NEWPDO cannot re-energize).
     const bool cut_ok = _callbacks.power_off && _callbacks.power_off();
     if (!cut_ok) {
-        ESP_LOGE(TAG, "Immediate VOUT isolation failed during PWR_OFF; controller keeps isolation pending for retry.");
-        return;
+        ESP_LOGE(TAG, "Immediate VOUT isolation failed during %s; controller keeps isolation pending for retry.",
+                 is_cycle ? "PWR_CYCLE" : "PWR_OFF");
+        return false;
     }
-    _power_off_state.store(PowerOffState::Executed, std::memory_order_release);
+
+    if (!is_cycle) {
+        _power_off_state.store(PowerOffState::Executed, std::memory_order_release);
+        return false;
+    }
+
+    // Step 3 (PWR_CYCLE only): Hold power OFF for off_s seconds (event-driven wake on stop()).
+    _power_off_state.store(PowerOffState::HoldingOff, std::memory_order_release);
+    ESP_LOGW(TAG, "PWR_CYCLE: holding VOUT OFF for %lu s...", static_cast<unsigned long>(off_s));
+    const EventBits_t stop_bits = xEventGroupWaitBits(
+        _exit_event_group,
+        kStopRequestedBit,
+        pdFALSE,
+        pdTRUE,
+        pdMS_TO_TICKS(off_s * 1'000u)
+    );
+    if ((stop_bits & kStopRequestedBit) != 0 || _shutdown_requested.load(std::memory_order_acquire)) {
+        ESP_LOGI(TAG, "PWR_CYCLE hold-off interrupted by stop(); leaving VOUT OFF.");
+        _power_off_state.store(PowerOffState::Executed, std::memory_order_release);
+        return false;
+    }
+
+    // Step 4: Restore VOUT (still gated by fault latch & [9V, 24V] envelope) and restart UART1.
+    if (!_callbacks.power_on || !_callbacks.power_on()) {
+        ESP_LOGE(TAG, "PWR_CYCLE: failed to restore VOUT! Leaving power OFF and UART pins high-Z.");
+        _power_off_state.store(PowerOffState::Executed, std::memory_order_release);
+        return false;
+    }
+
+    const esp_err_t uart_err = initUartHardware();
+    if (uart_err != ESP_OK) {
+        ESP_LOGE(TAG, "PWR_CYCLE: VOUT restored but UART%d restart failed: %s",
+                 _config.port, esp_err_to_name(uart_err));
+        _power_cycle_off_s = 0;
+        _power_off_state.store(PowerOffState::Idle, std::memory_order_release);
+        return false;
+    }
+
+    _power_cycle_off_s = 0;
+    _power_off_deadline_tick = 0;
+    _power_off_state.store(PowerOffState::Idle, std::memory_order_release);
+    ESP_LOGI(TAG, "PWR_CYCLE complete: VOUT restored and UART%d active.", _config.port);
+    return true;
 }
 
 void UartControlService::taskLoop()
@@ -343,7 +454,9 @@ void UartControlService::taskLoop()
                     break;
                 }
                 if (_power_off_state.load(std::memory_order_acquire) == PowerOffState::Armed) {
-                    executePowerOffSequence();
+                    if (executePowerOffSequence()) {
+                        continue; // PWR_CYCLE completed and UART1 was re-initialized
+                    }
                     break;
                 }
                 continue;

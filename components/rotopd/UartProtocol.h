@@ -21,12 +21,22 @@ enum class UartError : uint8_t {
 enum class UartCommandType : uint8_t {
     TelReq,
     PwrOff,
+    PwrCycle,
     PwrAbort,
+    PwrStatus,
+};
+
+enum class PowerOffStatus : uint8_t {
+    Idle,
+    Armed,
+    HoldingOff,
+    Executed,
 };
 
 struct UartCommand {
     UartCommandType type = UartCommandType::TelReq;
     uint32_t delay_s = 0;
+    uint32_t off_s = 0;
 };
 
 struct UartFrameResult {
@@ -80,9 +90,34 @@ struct UartFrameResult {
 [[nodiscard]] size_t formatAckPwrOff(uint32_t delay_s, std::span<char> out) noexcept;
 
 /**
+ * @brief Format "$ACK,PWR_CYCLE,<delay_s>,<off_s>*<CRC8>\n".
+ */
+[[nodiscard]] size_t formatAckPwrCycle(uint32_t delay_s, uint32_t off_s, std::span<char> out) noexcept;
+
+/**
+ * @brief Convert a power-off status enum to its wire token ("IDLE", "ARMED", "HOLDING_OFF", "EXECUTED").
+ */
+[[nodiscard]] constexpr std::string_view powerOffStatusToString(const PowerOffStatus status) noexcept {
+    switch (status) {
+        case PowerOffStatus::Idle:       return "IDLE";
+        case PowerOffStatus::Armed:      return "ARMED";
+        case PowerOffStatus::HoldingOff: return "HOLDING_OFF";
+        case PowerOffStatus::Executed:   return "EXECUTED";
+    }
+    return "IDLE";
+}
+
+/**
  * @brief Format "$ACK,PWR_ABORT*<CRC8>\n".
  */
 [[nodiscard]] size_t formatAckPwrAbort(std::span<char> out) noexcept;
+
+/**
+ * @brief Format "$PWR_STATUS,<IDLE|ARMED|EXECUTED>,<remaining_ms>*<CRC8>\n".
+ */
+[[nodiscard]] size_t formatPwrStatus(PowerOffStatus status,
+                                     uint32_t remaining_ms,
+                                     std::span<char> out) noexcept;
 
 /**
  * @brief Format "$ERR,<CODE>*<CRC8>\n".

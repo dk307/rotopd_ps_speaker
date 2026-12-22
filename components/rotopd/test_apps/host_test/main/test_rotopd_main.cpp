@@ -1047,6 +1047,54 @@ static void test_uart_protocol_framer_and_validation(void) {
     TEST_ASSERT_TRUE(res.has_value() && res->command.has_value());
     TEST_ASSERT_EQUAL(UartCommandType::PwrAbort, res->command->type);
 
+    // PWR_STATUS request & response formatting round-trip
+    n = formatFrame("PWR_STATUS", frame);
+    feedFrame(framer, std::string_view(frame.data(), n), res);
+    TEST_ASSERT_TRUE(res.has_value() && res->command.has_value());
+    TEST_ASSERT_EQUAL(UartCommandType::PwrStatus, res->command->type);
+
+    n = formatPwrStatus(PowerOffStatus::Idle, 0, frame);
+    TEST_ASSERT_EQUAL_UINT32(formatFrame("PWR_STATUS,IDLE,0", std::span<char>(frame).subspan(64)), n);
+    TEST_ASSERT_EQUAL_MEMORY(frame.data() + 64, frame.data(), n);
+
+    n = formatPwrStatus(PowerOffStatus::Armed, 24500, frame);
+    TEST_ASSERT_EQUAL_UINT32(formatFrame("PWR_STATUS,ARMED,24500", std::span<char>(frame).subspan(64)), n);
+    TEST_ASSERT_EQUAL_MEMORY(frame.data() + 64, frame.data(), n);
+
+    n = formatPwrStatus(PowerOffStatus::HoldingOff, 0, frame);
+    TEST_ASSERT_EQUAL_UINT32(formatFrame("PWR_STATUS,HOLDING_OFF,0", std::span<char>(frame).subspan(64)), n);
+    TEST_ASSERT_EQUAL_MEMORY(frame.data() + 64, frame.data(), n);
+
+    n = formatPwrStatus(PowerOffStatus::Executed, 0, frame);
+    TEST_ASSERT_EQUAL_UINT32(formatFrame("PWR_STATUS,EXECUTED,0", std::span<char>(frame).subspan(64)), n);
+    TEST_ASSERT_EQUAL_MEMORY(frame.data() + 64, frame.data(), n);
+
+    // PWR_CYCLE valid & bounds
+    feedFrame(framer, "$PWR_CYCLE,30,5,CONFIRM*27\n", res);
+    TEST_ASSERT_TRUE(res.has_value() && res->command.has_value());
+    TEST_ASSERT_EQUAL(UartCommandType::PwrCycle, res->command->type);
+    TEST_ASSERT_EQUAL_UINT32(30, res->command->delay_s);
+    TEST_ASSERT_EQUAL_UINT32(5, res->command->off_s);
+
+    n = formatAckPwrCycle(30, 5, frame);
+    TEST_ASSERT_EQUAL_MEMORY("$ACK,PWR_CYCLE,30,5*55\n", frame.data(), n);
+
+    for (const std::string_view bad : {
+             "PWR_CYCLE",
+             "PWR_CYCLE,30,CONFIRM",
+             "PWR_CYCLE,9,5,CONFIRM",
+             "PWR_CYCLE,301,5,CONFIRM",
+             "PWR_CYCLE,30,0,CONFIRM",
+             "PWR_CYCLE,30,301,CONFIRM",
+             "PWR_CYCLE,30,5,NOPE",
+             "PWR_CYCLE,30,5",
+         }) {
+        n = formatFrame(bad, frame);
+        feedFrame(framer, std::string_view(frame.data(), n), res);
+        TEST_ASSERT_TRUE(res.has_value() && res->error.has_value());
+        TEST_ASSERT_EQUAL(UartError::BadArg, *res->error);
+    }
+
     // Oversized line (> 128 bytes) dropped cleanly; next valid frame succeeds
     std::string huge = "$";
     huge.append(140, 'A');
@@ -1095,6 +1143,21 @@ static void test_controller_power_off_latch_blocks_reenable(void) {
     vTaskDelay(pdMS_TO_TICKS(60));
     TEST_ASSERT_FALSE(ctrl.isOutputEnabled());
     TEST_ASSERT_EQUAL_HEX8(0x11, mock.lastSystemWrite());
+
+    // PWR_CYCLE restore succeeds when no hardware fault is active and VBUS is in envelope
+    mock.setVreqMv(20'000);
+    mock.setVoltageMv(20'000);
+    TEST_ASSERT_TRUE(ctrl.restorePower());
+    TEST_ASSERT_FALSE(ctrl.isPowerOffLatched());
+    TEST_ASSERT_TRUE(ctrl.isOutputEnabled());
+
+    // After a hardware fault latches, restorePower() MUST refuse to re-energize
+    TEST_ASSERT_TRUE(ctrl.latchPowerOff());
+    mock.raiseInterrupt(std::to_underlying(Ap33772Mask::Ocp));
+    for (int i = 0; i < 40 && !ctrl.hasFault(); ++i) vTaskDelay(pdMS_TO_TICKS(10));
+    TEST_ASSERT_TRUE(ctrl.hasFault());
+    TEST_ASSERT_FALSE(ctrl.restorePower());
+    TEST_ASSERT_FALSE(ctrl.isOutputEnabled());
 
     ctrl.stop();
 }
