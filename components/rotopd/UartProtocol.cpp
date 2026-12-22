@@ -95,6 +95,9 @@ UartFrameResult parsePayload(const std::string_view payload) noexcept {
     if (payload == "PWR_ABORT") {
         return UartFrameResult{ .command = UartCommand{ .type = UartCommandType::PwrAbort } };
     }
+    if (payload == "PWR_STATUS") {
+        return UartFrameResult{ .command = UartCommand{ .type = UartCommandType::PwrStatus } };
+    }
 
     constexpr std::string_view kPwrOffPrefix = "PWR_OFF,";
     constexpr std::string_view kConfirmSuffix = ",CONFIRM";
@@ -115,6 +118,38 @@ UartFrameResult parsePayload(const std::string_view payload) noexcept {
         }
         return UartFrameResult{
             .command = UartCommand{ .type = UartCommandType::PwrOff, .delay_s = *delay_opt }
+        };
+    }
+
+    constexpr std::string_view kPwrCyclePrefix = "PWR_CYCLE,";
+    if (payload == "PWR_CYCLE") {
+        return UartFrameResult{ .error = UartError::BadArg };
+    }
+    if (payload.starts_with(kPwrCyclePrefix)) {
+        const std::string_view rest = payload.substr(kPwrCyclePrefix.size());
+        if (!rest.ends_with(kConfirmSuffix)) {
+            return UartFrameResult{ .error = UartError::BadArg };
+        }
+        const std::string_view args = rest.substr(0, rest.size() - kConfirmSuffix.size());
+        const size_t comma_pos = args.find(',');
+        if (comma_pos == std::string_view::npos) {
+            return UartFrameResult{ .error = UartError::BadArg };
+        }
+        const auto delay_opt = parseStrictUint32(args.substr(0, comma_pos));
+        const auto off_opt   = parseStrictUint32(args.substr(comma_pos + 1));
+        if (!delay_opt.has_value() || !off_opt.has_value() ||
+            *delay_opt < ROTOPD_UART_PWR_OFF_MIN_S ||
+            *delay_opt > ROTOPD_UART_PWR_OFF_MAX_S ||
+            *off_opt < ROTOPD_UART_PWR_CYCLE_OFF_MIN_S ||
+            *off_opt > ROTOPD_UART_PWR_CYCLE_OFF_MAX_S) {
+            return UartFrameResult{ .error = UartError::BadArg };
+        }
+        return UartFrameResult{
+            .command = UartCommand{
+                .type = UartCommandType::PwrCycle,
+                .delay_s = *delay_opt,
+                .off_s = *off_opt,
+            }
         };
     }
 
@@ -160,8 +195,18 @@ size_t formatAckPwrOff(const uint32_t delay_s, const std::span<char> out) noexce
     return formatPayloadFrame(out, "ACK,PWR_OFF,", delay_s);
 }
 
+size_t formatAckPwrCycle(const uint32_t delay_s, const uint32_t off_s, const std::span<char> out) noexcept {
+    return formatPayloadFrame(out, "ACK,PWR_CYCLE,", delay_s, ",", off_s);
+}
+
 size_t formatAckPwrAbort(const std::span<char> out) noexcept {
     return formatFrame("ACK,PWR_ABORT", out);
+}
+
+size_t formatPwrStatus(const PowerOffStatus status,
+                       const uint32_t remaining_ms,
+                       const std::span<char> out) noexcept {
+    return formatPayloadFrame(out, "PWR_STATUS,", powerOffStatusToString(status), ",", remaining_ms);
 }
 
 size_t formatError(const UartError err, const std::span<char> out) noexcept {

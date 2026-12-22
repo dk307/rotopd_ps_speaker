@@ -42,6 +42,7 @@ extern "C" void app_main(void)
         .get_telemetry = []() { return controller.getTelemetry(); },
         .get_uptime_ms = []() { return esp_log_timestamp(); },
         .power_off     = []() { return controller.latchPowerOff(); },
+        .power_on      = []() { return controller.restorePower(); },
     };
     static UartControlService uart_service(uart_config, std::move(uart_callbacks));
     const esp_err_t uart_err = uart_service.begin();

@@ -426,6 +426,28 @@ bool RotoPDController::latchPowerOff()
     return ok;
 }
 
+bool RotoPDController::restorePower()
+{
+    {
+        std::lock_guard<std::mutex> lock(_output_state_mutex);
+        if (_fault_active.load() || !_running.load() || _shutdown_requested.load()) {
+            ESP_LOGE(TAG, "Refusing to restore VOUT: fault, shutdown, or stopped state active!");
+            return false;
+        }
+        _power_off_latched.store(false);
+    }
+
+    if (!setOutput(true)) {
+        const bool relatched = latchPowerOff();
+        ESP_LOGE(TAG, "Failed to restore VOUT after PWR_CYCLE; re-latch %s.",
+                 relatched ? "succeeded" : "failed (I2C OFF pending retry)");
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Power restored after PWR_CYCLE hold-off.");
+    return true;
+}
+
 bool RotoPDController::setOutput(const bool enable)
 {
     if (enable) {

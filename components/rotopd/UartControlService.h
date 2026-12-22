@@ -43,6 +43,7 @@ struct UartControlCallbacks {
     std::function<RotoPDTelemetry()> get_telemetry;
     std::function<uint32_t()> get_uptime_ms;
     std::function<bool()> power_off;
+    std::function<bool()> power_on;
 };
 
 /**
@@ -74,10 +75,12 @@ private:
     enum class PowerOffState : uint8_t {
         Idle,
         Armed,
+        HoldingOff,
         Executed,
     };
 
-    static constexpr EventBits_t kTaskExitedBit = (1u << 0);
+    static constexpr EventBits_t kTaskExitedBit    = (1u << 0);
+    static constexpr EventBits_t kStopRequestedBit = (1u << 1);
 
     UartControlConfig _config;
     UartControlCallbacks _callbacks;
@@ -91,6 +94,7 @@ private:
     // Deadline is owned exclusively by taskLoop() — no timer daemon or state mutex needed.
     std::atomic<PowerOffState> _power_off_state{PowerOffState::Idle};
     TickType_t _power_off_deadline_tick = 0;
+    uint32_t _power_cycle_off_s = 0;
 
     std::atomic<bool> _running{false};
     std::atomic<bool> _uart_active{false};
@@ -104,6 +108,7 @@ private:
     bool cancelPowerOff() noexcept;
     void handleCommand(const UartProtocol::UartCommand &cmd);
     void sendFrame(std::span<const char> frame);
+    esp_err_t initUartHardware();
     [[nodiscard]] bool deinitUartAndFloatPins();
-    void executePowerOffSequence();
+    [[nodiscard]] bool executePowerOffSequence();
 };

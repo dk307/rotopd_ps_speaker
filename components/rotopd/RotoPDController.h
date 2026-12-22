@@ -91,9 +91,16 @@ public:
     /**
      * @brief Latch host-requested power-off and isolate VOUT.
      *        Prevents subsequent NEWPDO events or retry paths from re-energizing VOUT
-     *        until the controller is restarted. Preserves deferred isolation retries if I2C NACKs.
+     *        until restorePower() is called or the controller is restarted.
+     *        Preserves deferred isolation retries if I2C NACKs.
      */
     [[nodiscard]] bool latchPowerOff();
+
+    /**
+     * @brief Clear the host power-off latch and re-energize VOUT (used after PWR_CYCLE hold-off).
+     *        Refuses to restore if a hardware fault is latched or voltage is outside [9V, 24V].
+     */
+    [[nodiscard]] bool restorePower();
 
     /**
      * @brief Event-driven wait for the AP33772S NEWPDO hardware interrupt.
