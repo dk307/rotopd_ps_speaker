@@ -398,6 +398,7 @@ bool UartControlService::executePowerOffSequence()
     }
     if (_shutdown_requested.load(std::memory_order_acquire) ||
         (xEventGroupGetBits(_exit_event_group) & kStopRequestedBit) != 0) {
+        (void)deinitUartAndFloatPins();
         const bool isolated = _callbacks.power_off && _callbacks.power_off();
         ESP_LOGW(TAG, "PWR_CYCLE: stop() arrived during UART%d restart; re-isolation %s.",
                  _config.port, isolated ? "ok" : "FAILED (retry pending)");
