@@ -438,8 +438,9 @@ bool RotoPDController::restorePower()
     }
 
     if (!setOutput(true)) {
-        (void)latchPowerOff();
-        ESP_LOGE(TAG, "Failed to restore VOUT after PWR_CYCLE; isolation latched for retry.");
+        const bool relatched = latchPowerOff();
+        ESP_LOGE(TAG, "Failed to restore VOUT after PWR_CYCLE; re-latch %s.",
+                 relatched ? "succeeded" : "failed (I2C OFF pending retry)");
         return false;
     }
 

@@ -363,8 +363,9 @@ bool UartControlService::executePowerOffSequence()
         return false;
     }
     if (_shutdown_requested.load(std::memory_order_acquire)) {
-        ESP_LOGI(TAG, "PWR_CYCLE: stop() arrived during restore; re-isolating VOUT.");
-        (void)_callbacks.power_off();
+        const bool isolated = _callbacks.power_off && _callbacks.power_off();
+        ESP_LOGW(TAG, "PWR_CYCLE: stop() arrived during restore; re-isolation %s.",
+                 isolated ? "ok" : "FAILED (retry pending)");
         _power_off_state.store(PowerOffState::Executed, std::memory_order_release);
         return false;
     }
@@ -395,13 +396,24 @@ bool UartControlService::executePowerOffSequence()
             }
         }
     }
+    if (_shutdown_requested.load(std::memory_order_acquire) ||
+        (xEventGroupGetBits(_exit_event_group) & kStopRequestedBit) != 0) {
+        const bool isolated = _callbacks.power_off && _callbacks.power_off();
+        ESP_LOGW(TAG, "PWR_CYCLE: stop() arrived during UART%d restart; re-isolation %s.",
+                 _config.port, isolated ? "ok" : "FAILED (retry pending)");
+        _power_cycle_off_s = 0;
+        _power_off_deadline_tick = 0;
+        _power_off_state.store(PowerOffState::Executed, std::memory_order_release);
+        return false;
+    }
     if (uart_err != ESP_OK) {
         ESP_LOGE(TAG, "PWR_CYCLE: VOUT restored but UART%d restart failed after %lu attempts: %s",
                  _config.port,
                  static_cast<unsigned long>(kMaxUartRestartAttempts),
                  esp_err_to_name(uart_err));
         _power_cycle_off_s = 0;
-        _power_off_state.store(PowerOffState::Idle, std::memory_order_release);
+        _power_off_deadline_tick = 0;
+        _power_off_state.store(PowerOffState::Executed, std::memory_order_release);
         return false;
     }
 
