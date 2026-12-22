@@ -113,7 +113,7 @@ struct UartFrameResult {
 [[nodiscard]] size_t formatAckPwrAbort(std::span<char> out) noexcept;
 
 /**
- * @brief Format "$PWR_STATUS,<IDLE|ARMED|EXECUTED>,<remaining_ms>*<CRC8>\n".
+ * @brief Format "$PWR_STATUS,<IDLE|ARMED|HOLDING_OFF|EXECUTED>,<remaining_ms>*<CRC8>\n".
  */
 [[nodiscard]] size_t formatPwrStatus(PowerOffStatus status,
                                      uint32_t remaining_ms,

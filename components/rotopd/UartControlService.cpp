@@ -358,10 +358,37 @@ bool UartControlService::executePowerOffSequence()
         return false;
     }
 
-    const esp_err_t uart_err = initUartHardware();
+    constexpr uint32_t kMaxUartRestartAttempts = 3;
+    constexpr uint32_t kUartRestartBackoffMs   = 100;
+    esp_err_t uart_err = ESP_FAIL;
+    for (uint32_t attempt = 1; attempt <= kMaxUartRestartAttempts; ++attempt) {
+        uart_err = initUartHardware();
+        if (uart_err == ESP_OK) {
+            break;
+        }
+        ESP_LOGW(TAG, "PWR_CYCLE: UART%d restart attempt %lu/%lu failed: %s",
+                 _config.port,
+                 static_cast<unsigned long>(attempt),
+                 static_cast<unsigned long>(kMaxUartRestartAttempts),
+                 esp_err_to_name(uart_err));
+        if (attempt < kMaxUartRestartAttempts) {
+            const EventBits_t b = xEventGroupWaitBits(
+                _exit_event_group,
+                kStopRequestedBit,
+                pdFALSE,
+                pdTRUE,
+                pdMS_TO_TICKS(kUartRestartBackoffMs)
+            );
+            if ((b & kStopRequestedBit) != 0 || _shutdown_requested.load(std::memory_order_acquire)) {
+                break;
+            }
+        }
+    }
     if (uart_err != ESP_OK) {
-        ESP_LOGE(TAG, "PWR_CYCLE: VOUT restored but UART%d restart failed: %s",
-                 _config.port, esp_err_to_name(uart_err));
+        ESP_LOGE(TAG, "PWR_CYCLE: VOUT restored but UART%d restart failed after %lu attempts: %s",
+                 _config.port,
+                 static_cast<unsigned long>(kMaxUartRestartAttempts),
+                 esp_err_to_name(uart_err));
         _power_cycle_off_s = 0;
         _power_off_state.store(PowerOffState::Idle, std::memory_order_release);
         return false;

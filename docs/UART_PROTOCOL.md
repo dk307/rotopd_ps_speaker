@@ -14,7 +14,7 @@
   * **Never use `UART0`:** ESP-IDF log output interleaves mid-frame and breaks framing/CRC.
 * **Raspberry Pi 4:** Hardware PL011 UART (e.g. `dtoverlay=uart4` → TXD4 `GPIO8` / Pin 24, RXD4 `GPIO9` / Pin 21; or `/dev/ttyAMA0` with `dtoverlay=disable-bt`).
   * **Avoid mini-UART (`/dev/ttyS0`):** Pi VPU clock scaling causes baud drift and silent framing/CRC errors.
-  * Disable SPI0 (`dtparam=spi=on`) when using `uart4`, as SPI0 shares Pins 21 & 24.
+  * Disable SPI0 (`dtparam=spi=off`) when using `uart4`, as SPI0 shares Pins 21 & 24.
 * **Grounding:** Do not share the high-current 24V power return as the UART signal ground. Load spikes induce ground bounce and bit corruption.
 
 ---
@@ -67,7 +67,7 @@ All numeric values are integers to avoid MCU float formatting overhead:
   * `IDLE`: No shutdown countdown is armed (`remaining_ms` = `0`).
   * `ARMED`: Countdown is active; `remaining_ms` counts down monotonically toward `0` (clamped at `0` once expired while draining already-queued events).
   * `HOLDING_OFF`: `PWR_CYCLE` has cut VOUT and is holding power OFF for `off_s` (`remaining_ms` = `0`; `UART1` is de-initialized during this phase).
-  * `EXECUTED`: Power-off isolation sequence completed and VOUT was latched OFF (`remaining_ms` = `0`). Note: on the ESP32-S3, `UART1` is de-initialized immediately before opening the 24V switch, so `EXECUTED` is typically only observed via internal state/tests or if the host queries before teardown.
+  * `EXECUTED`: Power-off isolation sequence completed and VOUT was latched OFF (`remaining_ms` = `0`). Note: on the ESP32-S3, `UART1` is de-initialized immediately before opening the 24V switch, so `EXECUTED` is only observable via internal state/tests; host queries before teardown see `ARMED`.
 * **Errors:** `PWR_STATUS` takes no arguments; malformed variants (e.g. `PWR_STATUS,1`) return `$ERR,BAD_CMD*<CRC>\n`.
 
 ---

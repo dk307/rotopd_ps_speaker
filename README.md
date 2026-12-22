@@ -26,7 +26,7 @@ The firmware enforces a multi-layer defense-in-depth architecture to ensure the 
 
 ## Host UART Telemetry & Power Control (Raspberry Pi 4)
 
-Dedicated `UART1` (`19200 8N1`, `GPIO44` TX → Pi4 Pin 21 / `GPIO35` RX ← Pi4 Pin 24) request–response protocol for telemetry polling (`TEL_REQ`), safe power-off countdown (`PWR_OFF` / `PWR_ABORT`), and shutdown progress (`PWR_STATUS`). See [`docs/UART_PROTOCOL.md`](docs/UART_PROTOCOL.md) for the full specification and verified CRC-8-CCITT frames.
+Dedicated `UART1` (`19200 8N1`, `GPIO44` TX → Pi4 Pin 21 / `GPIO35` RX ← Pi4 Pin 24) request–response protocol for telemetry polling (`TEL_REQ`), safe power-off countdown (`PWR_OFF` / `PWR_ABORT`), hard power-cycling (`PWR_CYCLE`), and shutdown progress (`PWR_STATUS`). See [`docs/UART_PROTOCOL.md`](docs/UART_PROTOCOL.md) for the full specification and verified CRC-8-CCITT frames.
 
 ---
 
