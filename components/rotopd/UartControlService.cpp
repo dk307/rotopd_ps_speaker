@@ -352,8 +352,19 @@ bool UartControlService::executePowerOffSequence()
     }
 
     // Step 4: Restore VOUT (still gated by fault latch & [9V, 24V] envelope) and restart UART1.
+    if (_shutdown_requested.load(std::memory_order_acquire)) {
+        ESP_LOGI(TAG, "PWR_CYCLE aborted by stop() before restore; leaving VOUT OFF.");
+        _power_off_state.store(PowerOffState::Executed, std::memory_order_release);
+        return false;
+    }
     if (!_callbacks.power_on || !_callbacks.power_on()) {
         ESP_LOGE(TAG, "PWR_CYCLE: failed to restore VOUT! Leaving power OFF and UART pins high-Z.");
+        _power_off_state.store(PowerOffState::Executed, std::memory_order_release);
+        return false;
+    }
+    if (_shutdown_requested.load(std::memory_order_acquire)) {
+        ESP_LOGI(TAG, "PWR_CYCLE: stop() arrived during restore; re-isolating VOUT.");
+        (void)_callbacks.power_off();
         _power_off_state.store(PowerOffState::Executed, std::memory_order_release);
         return false;
     }

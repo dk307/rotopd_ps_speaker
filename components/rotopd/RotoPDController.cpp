@@ -438,9 +438,8 @@ bool RotoPDController::restorePower()
     }
 
     if (!setOutput(true)) {
-        std::lock_guard<std::mutex> lock(_output_state_mutex);
-        _power_off_latched.store(true);
-        ESP_LOGE(TAG, "Failed to restore VOUT after PWR_CYCLE; re-latching power-off for safety.");
+        (void)latchPowerOff();
+        ESP_LOGE(TAG, "Failed to restore VOUT after PWR_CYCLE; isolation latched for retry.");
         return false;
     }
 
