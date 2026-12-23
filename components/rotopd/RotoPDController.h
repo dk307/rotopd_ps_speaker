@@ -31,8 +31,9 @@ struct RotoPDConfig {
     uint32_t safety_stack_size = ROTOPD_SAFETY_STACK_SIZE; // 4096
     uint32_t app_stack_size    = ROTOPD_APP_STACK_SIZE;    // 4096
 
-    uint32_t keepalive_ms = ROTOPD_AVS_KEEPALIVE_MS;       // 350
-    uint32_t telemetry_ms = ROTOPD_TELEMETRY_MS;           // 1000
+    uint32_t keepalive_ms      = ROTOPD_AVS_KEEPALIVE_MS;  // 350
+    uint32_t telemetry_ms      = ROTOPD_TELEMETRY_MS;      // 1000
+    uint32_t epr_wave2_wait_ms = ROTOPD_EPR_WAVE2_WAIT_MS; // 600
 };
 
 /**
@@ -112,6 +113,7 @@ public:
     [[nodiscard]] bool isPowerOffLatched() const noexcept { return _power_off_latched.load(); }
     [[nodiscard]] bool isNegotiationReady() const noexcept { return _negotiation_ready.load(); }
     [[nodiscard]] bool isNewPdoReceived() const noexcept { return _new_pdo_received.load(); }
+    [[nodiscard]] bool isWaitingForEprWave2() const noexcept { return _waiting_for_epr_wave2.load(); }
     [[nodiscard]] bool isAVSActive() const noexcept { return _avs_active.load(); }
 
     /**
@@ -154,6 +156,7 @@ private:
     std::atomic<bool> _negotiation_ready{false};
     std::atomic<bool> _negotiation_in_progress{false};
     std::atomic<bool> _new_pdo_received{false};
+    std::atomic<bool> _waiting_for_epr_wave2{false};
     std::atomic<bool> _avs_active{false};
     std::atomic<bool> _output_enabled{false};
 
@@ -175,6 +178,8 @@ private:
     void handleGpioInterrupt();
 
     [[nodiscard]] bool serviceStatusRegister();
+    [[nodiscard]] bool hasEprPdo() const noexcept;
+    [[nodiscard]] bool waitForEprWave2IfNeeded();
     [[nodiscard]] bool isolateOutput();
     [[nodiscard]] bool isEnergizationBlocked(bool include_isolation_pending = false) const noexcept {
         return _fault_active.load() ||
