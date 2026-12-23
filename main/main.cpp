@@ -1,6 +1,8 @@
 #include "esp_log.h"
 #include "EspRadio.h"
 #include "RotoPDController.h"
+#include "StatusLed.h"
+#include "StatusLedPolicy.h"
 #include "UartControlService.h"
 
 static const char *TAG = "MAIN";
@@ -15,12 +17,19 @@ extern "C" void app_main(void)
     // 1. Platform hardware initialization: Disable wireless radio peripherals (SRP)
     EspRadio::disableAll();
 
+    // 1b. Status LED initialization (GPIO 2 red LED, normally OFF)
+    static StatusLed status_led;
+    if (const esp_err_t led_err = status_led.begin(); led_err != ESP_OK) {
+        ESP_LOGW(TAG, "Status LED unavailable: %s", esp_err_to_name(led_err));
+    }
+
     // 2. Bus hardware initialization: Initialize shared TwoWire I2C bus
     // This bus is shared between RotoPD (0x52) and future peripherals (e.g. screen at 0x3C)
     ESP_LOGI(TAG, "Initializing shared TwoWire I2C bus (SDA=GPIO%d, SCL=GPIO%d @ %d Hz)...",
              ROTOPD_I2C_SDA_GPIO, ROTOPD_I2C_SCL_GPIO, ROTOPD_I2C_FREQ_HZ);
     if (!Wire.begin(ROTOPD_I2C_SDA_GPIO, ROTOPD_I2C_SCL_GPIO, ROTOPD_I2C_FREQ_HZ)) {
         ESP_LOGE(TAG, "Failed to initialize shared TwoWire I2C bus!");
+        status_led.setState(StatusLedState::InitError);
         return;
     }
 
@@ -29,10 +38,14 @@ extern "C" void app_main(void)
 
     // Static instance ensures lifetime persists for FreeRTOS tasks
     static RotoPDController controller(Wire, config);
+    controller.setTelemetryCallback([](const RotoPDTelemetry &t) {
+        status_led.setState(evaluateStatusLedState(t));
+    });
 
     const esp_err_t err = controller.begin();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start RotoPD Controller: %s", esp_err_to_name(err));
+        status_led.setState(StatusLedState::InitError);
         return;
     }
 
@@ -48,6 +61,7 @@ extern "C" void app_main(void)
     const esp_err_t uart_err = uart_service.begin();
     if (uart_err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start UART Control Service: %s", esp_err_to_name(uart_err));
+        status_led.setState(StatusLedState::InitError);
         controller.stop();
         return;
     }

@@ -98,7 +98,8 @@ The codebase strictly enforces the Single Responsibility Principle across dedica
 | `AP33772S` | [`components/rotopd/ap33772s/AP33772S.h`](components/rotopd/ap33772s/AP33772S.h) | Low-level driver for AP33772S. Manages I2C registers, ADC voltage/current readings, and raw PDO parsing. |
 | `PowerNegotiator` | [`components/rotopd/PowerNegotiator.h`](components/rotopd/PowerNegotiator.h) | USB-PD 3.1 negotiation engine. Evaluates EPR AVS, Fixed, and PPS PDOs. Target: 24V; Min: 9V; Fallback search. |
 | `RotoPDController`| [`components/rotopd/RotoPDController.h`](components/rotopd/RotoPDController.h) | Dual-core FreeRTOS task coordinator (Core 0 safety ISR, Core 1 telemetry), fault latching, atomic state snapshot. |
-| `app_main` | [`main/main.cpp`](main/main.cpp) | Lean application composition root. Powers down radios, initializes shared `Wire`, and launches controller. |
+| `StatusLed` | [`components/rotopd/StatusLed.h`](components/rotopd/StatusLed.h) | Red status LED on `GPIO_NUM_2` driven via `espressif/led_indicator` (OFF in normal operation; signals lockout, fault, and init error). |
+| `app_main` | [`main/main.cpp`](main/main.cpp) | Lean application composition root. Powers down radios, initializes status LED & shared `Wire`, and launches controller. |
 
 ### Core Pinning & Task Model
 - **Core 0 (`rotopd_safety`, Priority 10)**: Real-time safety engine. Triggered by `PD_INT_3V` (`GPIO12`) ISR via `xTaskNotifyFromISR(SafetyEvent::IrqFired)`. Wakes in $<10\,\mu\text{s}$ to read `STATUS` register. Performs `350 ms` AVS and `3'000 ms` PPS keep-alive refreshes.

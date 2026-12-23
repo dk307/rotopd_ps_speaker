@@ -576,6 +576,7 @@ RotoPDTelemetry RotoPDController::getTelemetry() const noexcept
     t.power_w = (static_cast<float>(t.voltage_mv) * static_cast<float>(t.current_ma)) / 1'000'000.0f;
     t.output_enabled = _output_enabled.load();
     t.fault_active = _fault_active.load();
+    t.power_off_latched = _power_off_latched.load();
     t.avs_active = _avs_active.load();
     t.pps_active = _pd.isPPSActive();
     t.negotiation_ready = _negotiation_ready.load();
@@ -1043,6 +1044,14 @@ void RotoPDController::appTaskLoop()
 
         if (hasFlag(events, RotoEvent::Fault) || _fault_active.load()) {
             ESP_LOGE(TAG, "[FAULT STATE] System in safe shutdown. Output is isolated.");
+            TelemetryCallback cb_copy;
+            {
+                std::lock_guard<std::mutex> lock(_cb_mutex);
+                cb_copy = _telemetry_cb;
+            }
+            if (cb_copy) {
+                cb_copy(getTelemetry());
+            }
             continue;
         }
 
