@@ -191,6 +191,7 @@ private:
     }
     [[nodiscard]] bool tryEnableWithRetry();
     void latchFaultAndIsolate();
+    void invokeTelemetryCallback() const;
     void notifySafetyScheduleChanged() noexcept;
     esp_err_t initGpioInterrupt();
 };

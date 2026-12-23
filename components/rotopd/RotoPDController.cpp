@@ -83,6 +83,18 @@ void IRAM_ATTR RotoPDController::handleGpioInterrupt()
     }
 }
 
+void RotoPDController::invokeTelemetryCallback() const
+{
+    TelemetryCallback cb_copy;
+    {
+        std::lock_guard<std::mutex> lock(_cb_mutex);
+        cb_copy = _telemetry_cb;
+    }
+    if (cb_copy) {
+        cb_copy(getTelemetry());
+    }
+}
+
 void RotoPDController::notifySafetyScheduleChanged() noexcept
 {
     if (TaskHandle_t h = _safety_task_handle.load(std::memory_order_acquire); h != nullptr) {
@@ -1044,14 +1056,7 @@ void RotoPDController::appTaskLoop()
 
         if (hasFlag(events, RotoEvent::Fault) || _fault_active.load()) {
             ESP_LOGE(TAG, "[FAULT STATE] System in safe shutdown. Output is isolated.");
-            TelemetryCallback cb_copy;
-            {
-                std::lock_guard<std::mutex> lock(_cb_mutex);
-                cb_copy = _telemetry_cb;
-            }
-            if (cb_copy) {
-                cb_copy(getTelemetry());
-            }
+            invokeTelemetryCallback();
             continue;
         }
 
@@ -1225,15 +1230,7 @@ void RotoPDController::appTaskLoop()
                  temp_c,
                  _output_enabled.load() ? "ON" : "OFF");
 
-        TelemetryCallback cb_copy;
-        {
-            std::lock_guard<std::mutex> lock(_cb_mutex);
-            cb_copy = _telemetry_cb;
-        }
-        if (cb_copy) {
-            const RotoPDTelemetry t = getTelemetry();
-            cb_copy(t);
-        }
+        invokeTelemetryCallback();
     }
 
     (void)esp_task_wdt_delete(nullptr);

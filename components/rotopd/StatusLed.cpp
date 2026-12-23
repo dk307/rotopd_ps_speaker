@@ -68,6 +68,7 @@ int StatusLed::patternForState(const StatusLedState state) noexcept
 
 esp_err_t StatusLed::begin()
 {
+    std::lock_guard<std::mutex> lock(_mutex);
     if (_handle != nullptr) {
         return ESP_OK;
     }
@@ -99,6 +100,7 @@ esp_err_t StatusLed::begin()
 
 void StatusLed::stop()
 {
+    std::lock_guard<std::mutex> lock(_mutex);
     if (_handle == nullptr) {
         return;
     }
@@ -111,11 +113,12 @@ void StatusLed::stop()
 
 void StatusLed::setState(const StatusLedState state) noexcept
 {
+    std::lock_guard<std::mutex> lock(_mutex);
     if (_handle == nullptr) {
         return;
     }
 
-    const StatusLedState prev = _state.exchange(state, std::memory_order_acq_rel);
+    const StatusLedState prev = _state.load(std::memory_order_acquire);
     if (prev == state) {
         return;
     }
@@ -131,4 +134,5 @@ void StatusLed::setState(const StatusLedState state) noexcept
     } else {
         (void)led_indicator_set_on_off(_handle, false);
     }
+    _state.store(state, std::memory_order_release);
 }

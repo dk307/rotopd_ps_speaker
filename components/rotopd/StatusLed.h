@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <mutex>
 #include "driver/gpio.h"
 #include "esp_err.h"
 #include "led_indicator.h"
@@ -49,13 +50,13 @@ public:
 
 private:
     StatusLedConfig _config;
+    mutable std::mutex _mutex;
     led_indicator_handle_t _handle = nullptr;
     std::atomic<StatusLedState> _state{StatusLedState::Off};
 
     static constexpr int kBlinkDoubleBlink = 0;
     static constexpr int kBlinkFastBlink   = 1;
     static constexpr int kBlinkSolidOn     = 2;
-    static constexpr int kBlinkNum         = 3;
 
     [[nodiscard]] static int patternForState(StatusLedState state) noexcept;
 };

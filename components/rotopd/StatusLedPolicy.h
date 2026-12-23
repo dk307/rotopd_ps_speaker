@@ -7,8 +7,10 @@
 /**
  * @brief High-level semantic states for the GPIO 2 red status LED.
  *
- * The LED remains OFF during normal healthy operation, intentional host
- * power-off (PWR_OFF / PWR_CYCLE), and brief initial boot negotiation.
+ * The LED remains OFF during normal healthy operation and intentional host
+ * power-off (PWR_OFF / PWR_CYCLE). It double-blinks Lockout whenever VOUT is
+ * OFF without a fault or power-off latch (including during initial boot
+ * negotiation before the first contract settles).
  */
 enum class StatusLedState : uint8_t {
     Off,       // Healthy (VOUT ON) or intentional host power-off

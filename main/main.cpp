@@ -45,6 +45,7 @@ extern "C" void app_main(void)
     const esp_err_t err = controller.begin();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start RotoPD Controller: %s", esp_err_to_name(err));
+        controller.stop();
         status_led.setState(StatusLedState::InitError);
         return;
     }
@@ -61,8 +62,8 @@ extern "C" void app_main(void)
     const esp_err_t uart_err = uart_service.begin();
     if (uart_err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start UART Control Service: %s", esp_err_to_name(uart_err));
-        status_led.setState(StatusLedState::InitError);
         controller.stop();
+        status_led.setState(StatusLedState::InitError);
         return;
     }
 
