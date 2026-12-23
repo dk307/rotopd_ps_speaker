@@ -827,6 +827,7 @@ static void test_controller_newpdo_upgrade_and_drop(void) {
     cfg.safety_core_id = tskNO_AFFINITY;
     cfg.app_core_id = tskNO_AFFINITY;
     cfg.telemetry_ms = 50;
+    cfg.epr_wave2_wait_ms = 0; // Test specifically exercises post-energization SPR -> EPR upgrade
     RotoPDController &ctrl = createTestController(mockWire(), cfg);
 
     TEST_ASSERT_EQUAL(ESP_OK, ctrl.begin());
@@ -1122,6 +1123,7 @@ static void test_controller_power_off_latch_blocks_reenable(void) {
     cfg.safety_core_id = tskNO_AFFINITY;
     cfg.app_core_id = tskNO_AFFINITY;
     cfg.telemetry_ms = 50;
+    cfg.epr_wave2_wait_ms = 0; // SPR-only mock; skip Wave 2 wait for fast test startup
     RotoPDController &ctrl = createTestController(mockWire(), cfg);
     TEST_ASSERT_EQUAL(ESP_OK, ctrl.begin());
     for (int i = 0; i < 40 && !ctrl.isOutputEnabled(); ++i) vTaskDelay(pdMS_TO_TICKS(10));
@@ -1162,6 +1164,68 @@ static void test_controller_power_off_latch_blocks_reenable(void) {
     ctrl.stop();
 }
 
+static void test_controller_cold_boot_waits_for_epr_wave2(void) {
+    auto &mock = Ap33772sMock::instance();
+    mock.reset();
+    // Cold boot: Wave 1 SPR PDOs (up to 21V SPR PPS) already loaded before ESP32 boots
+    mock.setPdoRaw(1, makePdo(true, false, 8,  0, 50));   // 5V @ 3A Fixed
+    mock.setPdoRaw(5, makePdo(true, false, 15, 0, 200)); // 20V @ 5A Fixed
+    mock.setPdoRaw(6, makePdo(true, true,  15, 2, 210)); // 5-21V @ 5A SPR PPS
+
+    std::atomic<uint32_t> req_count{0};
+    std::atomic<uint8_t>  first_pdo_idx{0};
+    mock.setWriteCallback([&](uint8_t reg, std::span<const uint8_t>) {
+        if (reg != CMD_PD_REQMSG) {
+            return;
+        }
+        const uint16_t req  = mock.lastReqMsg();
+        const uint8_t idx   = static_cast<uint8_t>((req >> 12) & 0x0Fu);
+        const uint8_t v_raw = static_cast<uint8_t>(req & 0xFFu);
+        if (req_count.fetch_add(1) == 0) {
+            first_pdo_idx.store(idx);
+        }
+        if (idx >= 8) {
+            const uint32_t v_mv = static_cast<uint32_t>(v_raw) * 200u;
+            mock.setMsgResult(1);
+            mock.setVreqMv(v_mv);
+            mock.setIreqMa(5'000);
+            mock.setVoltageMv(v_mv);
+            mock.raiseInterrupt(std::to_underlying(Ap33772Mask::Ready));
+        } else {
+            mock.setMsgResult(1);
+            mock.setVreqMv(21'000);
+            mock.setIreqMa(5'000);
+            mock.setVoltageMv(21'000);
+            mock.raiseInterrupt(std::to_underlying(Ap33772Mask::Ready));
+        }
+    });
+
+    RotoPDConfig cfg{};
+    cfg.safety_core_id    = tskNO_AFFINITY;
+    cfg.app_core_id       = tskNO_AFFINITY;
+    cfg.telemetry_ms      = 50;
+    cfg.epr_wave2_wait_ms = 500;
+    RotoPDController &ctrl = createTestController(mockWire(), cfg);
+
+    TEST_ASSERT_EQUAL(ESP_OK, ctrl.begin());
+    // During Wave 2 wait, no premature SPR PPS request should have been transmitted
+    vTaskDelay(pdMS_TO_TICKS(60));
+    TEST_ASSERT_EQUAL_UINT32(0, req_count.load());
+    TEST_ASSERT_FALSE(ctrl.isOutputEnabled());
+
+    // Wave 2 EPR arrives via NEWPDO -> wakes immediately and negotiates 24V EPR AVS directly
+    mock.setPdoRaw(8, makePdo(true, true, 15, 1, 140)); // 15-28V @ 5A EPR AVS
+    mock.raiseInterrupt(std::to_underlying(Ap33772Mask::NewPdo));
+    for (int i = 0; i < 40 && !ctrl.isOutputEnabled(); ++i) vTaskDelay(pdMS_TO_TICKS(15));
+
+    TEST_ASSERT_TRUE(ctrl.isOutputEnabled());
+    TEST_ASSERT_TRUE(ctrl.isAVSActive());
+    TEST_ASSERT_EQUAL_UINT8(8, first_pdo_idx.load());
+    TEST_ASSERT_FALSE(ctrl.hasFault());
+
+    ctrl.stop();
+}
+
 extern "C" void app_main(void) {
     UNITY_BEGIN();
 
@@ -1195,6 +1259,7 @@ extern "C" void app_main(void) {
     RUN_TEST(test_uart_protocol_reference_frames_and_crc);
     RUN_TEST(test_uart_protocol_framer_and_validation);
     RUN_TEST(test_controller_power_off_latch_blocks_reenable);
+    RUN_TEST(test_controller_cold_boot_waits_for_epr_wave2);
 
     const int failures = UNITY_END();
     exit(failures == 0 ? 0 : 1);

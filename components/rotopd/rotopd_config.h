@@ -49,6 +49,11 @@ inline constexpr uint32_t    ROTOPD_AVS_KEEPALIVE_MS  = 350;
 // Interval for telemetry logging on Core 1 (milliseconds)
 inline constexpr uint32_t    ROTOPD_TELEMETRY_MS      = 1'000;
 
+// Bounded event-driven wait for Wave 2 EPR_Source_Capabilities (NEWPDO) when only SPR PDOs
+// are present on cold boot and target_voltage_mv > 20V. Wakes immediately on NEWPDO (0 ms
+// extra delay once EPR arrives); falls back to SPR on SPR-only chargers after this window.
+inline constexpr uint32_t    ROTOPD_EPR_WAVE2_WAIT_MS = 600;
+
 // =============================================================================
 // Host UART Telemetry & Power Control Protocol (Raspberry Pi 4)
 // Dedicated UART1 — never share with UART0 log output
