@@ -193,7 +193,7 @@ esp_err_t RotoPDController::begin()
     constexpr uint8_t kRequiredPdCfg =
         std::to_underlying(Ap33772PdConfig::EprModeEn | Ap33772PdConfig::PpsAvsEn);
     auto pdcfg_rb = _pd.tryReadPdConfig();
-    if (!pdcfg_rb.has_value() || ((*pdcfg_rb & kRequiredPdCfg) != kRequiredPdCfg)) {
+    if (!pdcfg_rb.has_value() || (*pdcfg_rb != kRequiredPdCfg)) {
         if (!_pd.setPdConfig(Ap33772PdConfig::EprModeEn | Ap33772PdConfig::PpsAvsEn)) {
             ESP_LOGE(TAG, "Failed to configure CMD_PDCONFIG!");
             return ESP_FAIL;
@@ -629,24 +629,32 @@ bool RotoPDController::waitForEprWave2IfNeeded()
         const TickType_t remaining_ticks = deadline_ticks - elapsed_ticks;
 
         uint32_t notified_bits = 0;
+        constexpr uint32_t kStaleBits = std::to_underlying(RotoEvent::Ready);
         const BaseType_t res = xTaskNotifyWait(
-            0,
-            std::to_underlying(RotoEvent::NewPdo),
+            kStaleBits,
+            std::to_underlying(RotoEvent::NewPdo) | kStaleBits,
             &notified_bits,
             remaining_ticks
         );
-
-        if (res != pdTRUE) {
-            break;
-        }
 
         if ((notified_bits & kAbortMask) != 0) {
             xTaskNotify(xTaskGetCurrentTaskHandle(), notified_bits & kAbortMask, eSetBits);
             return false;
         }
+        if (_fault_active.load() || _shutdown_requested.load()) {
+            return false;
+        }
+
+        if (res != pdTRUE) {
+            break;
+        }
 
         if (hasFlag(notified_bits, RotoEvent::NewPdo)) {
-            if (_pd.readSourceCapabilities() && hasEprPdo()) {
+            const bool read_ok = _pd.readSourceCapabilities() || _pd.readSourceCapabilities();
+            if (_fault_active.load() || _shutdown_requested.load()) {
+                return false;
+            }
+            if (read_ok && hasEprPdo()) {
                 const uint32_t waited_ms = static_cast<uint32_t>(pdTICKS_TO_MS(xTaskGetTickCount() - start_tick));
                 ESP_LOGI(TAG, "Wave 2 EPR capabilities received via NEWPDO in %lu ms (%d PDOs total).",
                          static_cast<unsigned long>(waited_ms), _pd.getNumPDO());
@@ -656,7 +664,11 @@ bool RotoPDController::waitForEprWave2IfNeeded()
     }
 
     // Final register check in case SRC_EPR_PDOx populated while NEWPDO was cleared during begin()
-    if (_pd.readSourceCapabilities() && hasEprPdo()) {
+    const bool final_read_ok = _pd.readSourceCapabilities();
+    if (_fault_active.load() || _shutdown_requested.load()) {
+        return false;
+    }
+    if (final_read_ok && hasEprPdo()) {
         const uint32_t waited_ms = static_cast<uint32_t>(pdTICKS_TO_MS(xTaskGetTickCount() - start_tick));
         ESP_LOGI(TAG, "Wave 2 EPR capabilities confirmed at end of wait (%lu ms, %d PDOs total).",
                  static_cast<unsigned long>(waited_ms), _pd.getNumPDO());
@@ -664,10 +676,15 @@ bool RotoPDController::waitForEprWave2IfNeeded()
     }
 
     const uint32_t waited_ms = static_cast<uint32_t>(pdTICKS_TO_MS(xTaskGetTickCount() - start_tick));
+    const uint8_t opmode_val = _pd.tryReadOpMode().value_or(0);
+    const uint8_t pdcfg_val  = _pd.tryReadPdConfig().value_or(0);
+    if (_fault_active.load() || _shutdown_requested.load()) {
+        return false;
+    }
     ESP_LOGI(TAG, "No EPR PDOs received within %lu ms (OPMODE=0x%02X, PDCONFIG=0x%02X); proceeding with SPR capabilities (%d PDOs).",
              static_cast<unsigned long>(waited_ms),
-             _pd.tryReadOpMode().value_or(0),
-             _pd.tryReadPdConfig().value_or(0),
+             opmode_val,
+             pdcfg_val,
              _pd.getNumPDO());
     return true;
 }
@@ -685,48 +702,56 @@ bool RotoPDController::waitForSourceCapabilities(const uint32_t timeout_ms)
         }
     }
 
+    bool caps_found = false;
+
     // 1. Fast path: check if source capabilities are already loaded in AP33772S registers
     if (_pd.readSourceCapabilities() && _pd.getNumPDO() > 0) {
         _new_pdo_received.store(true);
         ESP_LOGI(TAG, "Source capabilities already present (%d PDOs detected).",
                  _pd.getNumPDO());
-        return waitForEprWave2IfNeeded();
+        caps_found = true;
     }
 
     // 2. Event-driven wait for NEWPDO hardware interrupt from Core 0 safety task
-    ESP_LOGI(TAG, "Waiting for Source Capabilities via NEWPDO hardware interrupt (timeout %lu ms)...",
-             static_cast<unsigned long>(timeout_ms));
-    uint32_t notified_bits = 0;
-    const BaseType_t res = xTaskNotifyWait(
-        0,
-        std::to_underlying(RotoEvent::NewPdo),
-        &notified_bits,
-        pdMS_TO_TICKS(timeout_ms)
-    );
+    if (!caps_found) {
+        ESP_LOGI(TAG, "Waiting for Source Capabilities via NEWPDO hardware interrupt (timeout %lu ms)...",
+                 static_cast<unsigned long>(timeout_ms));
+        uint32_t notified_bits = 0;
+        const BaseType_t res = xTaskNotifyWait(
+            0,
+            std::to_underlying(RotoEvent::NewPdo),
+            &notified_bits,
+            pdMS_TO_TICKS(timeout_ms)
+        );
 
-    if (res == pdTRUE) {
-        if (hasFlag(notified_bits, RotoEvent::Fault) || hasFlag(notified_bits, RotoEvent::Shutdown)) {
-            return false;
-        }
-        if (hasFlag(notified_bits, RotoEvent::NewPdo)) {
-            if (_pd.readSourceCapabilities() && _pd.getNumPDO() > 0) {
-                _new_pdo_received.store(true);
-                ESP_LOGI(TAG, "Source capabilities received via NEWPDO interrupt! (%d PDOs detected).",
-                         _pd.getNumPDO());
-                return waitForEprWave2IfNeeded();
+        if (res == pdTRUE) {
+            if (hasFlag(notified_bits, RotoEvent::Fault) || hasFlag(notified_bits, RotoEvent::Shutdown)) {
+                return false;
+            }
+            if (hasFlag(notified_bits, RotoEvent::NewPdo)) {
+                if (_pd.readSourceCapabilities() && _pd.getNumPDO() > 0) {
+                    _new_pdo_received.store(true);
+                    ESP_LOGI(TAG, "Source capabilities received via NEWPDO interrupt! (%d PDOs detected).",
+                             _pd.getNumPDO());
+                    caps_found = true;
+                }
             }
         }
     }
 
     // 3. Final register check in case interrupt fired during setup window
-    if (_pd.readSourceCapabilities() && _pd.getNumPDO() > 0) {
+    if (!caps_found && _pd.readSourceCapabilities() && _pd.getNumPDO() > 0) {
         _new_pdo_received.store(true);
         ESP_LOGI(TAG, "Source capabilities confirmed after wait (%d PDOs detected).", _pd.getNumPDO());
-        return waitForEprWave2IfNeeded();
+        caps_found = true;
     }
 
-    ESP_LOGE(TAG, "Timed out waiting for Source Capabilities from charger!");
-    return false;
+    if (!caps_found) {
+        ESP_LOGE(TAG, "Timed out waiting for Source Capabilities from charger!");
+        return false;
+    }
+
+    return waitForEprWave2IfNeeded();
 }
 
 bool RotoPDController::serviceStatusRegister()
