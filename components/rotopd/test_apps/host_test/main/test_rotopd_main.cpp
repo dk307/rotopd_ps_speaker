@@ -1208,8 +1208,9 @@ static void test_controller_cold_boot_waits_for_epr_wave2(void) {
     RotoPDController &ctrl = createTestController(mockWire(), cfg);
 
     TEST_ASSERT_EQUAL(ESP_OK, ctrl.begin());
-    // During Wave 2 wait, no premature SPR PPS request should have been transmitted
-    vTaskDelay(pdMS_TO_TICKS(60));
+    // Wait explicitly until the app task enters the Wave 2 wait window
+    for (int i = 0; i < 40 && !ctrl.isWaitingForEprWave2(); ++i) vTaskDelay(pdMS_TO_TICKS(5));
+    TEST_ASSERT_TRUE(ctrl.isWaitingForEprWave2());
     TEST_ASSERT_EQUAL_UINT32(0, req_count.load());
     TEST_ASSERT_FALSE(ctrl.isOutputEnabled());
 

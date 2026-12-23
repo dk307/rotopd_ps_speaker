@@ -113,6 +113,7 @@ public:
     [[nodiscard]] bool isPowerOffLatched() const noexcept { return _power_off_latched.load(); }
     [[nodiscard]] bool isNegotiationReady() const noexcept { return _negotiation_ready.load(); }
     [[nodiscard]] bool isNewPdoReceived() const noexcept { return _new_pdo_received.load(); }
+    [[nodiscard]] bool isWaitingForEprWave2() const noexcept { return _waiting_for_epr_wave2.load(); }
     [[nodiscard]] bool isAVSActive() const noexcept { return _avs_active.load(); }
 
     /**
@@ -155,6 +156,7 @@ private:
     std::atomic<bool> _negotiation_ready{false};
     std::atomic<bool> _negotiation_in_progress{false};
     std::atomic<bool> _new_pdo_received{false};
+    std::atomic<bool> _waiting_for_epr_wave2{false};
     std::atomic<bool> _avs_active{false};
     std::atomic<bool> _output_enabled{false};
 

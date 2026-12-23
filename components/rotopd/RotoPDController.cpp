@@ -596,29 +596,68 @@ bool RotoPDController::hasEprPdo() const noexcept
 bool RotoPDController::waitForEprWave2IfNeeded()
 {
     constexpr uint32_t kSprMaxFixedVoltageMv = 20'000;
+    constexpr uint32_t kCapsReadAttempts     = 2;
+    constexpr uint32_t kAbortMask =
+        std::to_underlying(RotoEvent::Fault) | std::to_underlying(RotoEvent::Shutdown);
+    constexpr uint32_t kStaleBits = std::to_underlying(RotoEvent::Ready);
+
+    const auto aborted = [&]() noexcept {
+        return _fault_active.load() || _shutdown_requested.load();
+    };
+
+    if (aborted()) {
+        return false;
+    }
     if (_config.epr_wave2_wait_ms == 0 ||
         _config.negotiation.target_voltage_mv <= kSprMaxFixedVoltageMv ||
         hasEprPdo()) {
         return true;
     }
 
-    if (_fault_active.load() || _shutdown_requested.load()) {
+    const TickType_t start_tick     = xTaskGetTickCount();
+    const TickType_t deadline_ticks = pdMS_TO_TICKS(_config.epr_wave2_wait_ms);
+
+    const auto read_caps = [&]() {
+        for (uint32_t attempt = 0; attempt < kCapsReadAttempts; ++attempt) {
+            if (_pd.readSourceCapabilities()) {
+                return true;
+            }
+        }
         return false;
-    }
+    };
+
+    const auto elapsed_ms = [&]() noexcept {
+        return static_cast<uint32_t>(pdTICKS_TO_MS(xTaskGetTickCount() - start_tick));
+    };
+
+    // Refresh capabilities with bounded retry; returns true only if EPR PDOs are confirmed
+    const auto refresh_and_check_epr = [&](const char *source_label, bool &read_ok_out) {
+        read_ok_out = read_caps();
+        if (aborted()) {
+            return false;
+        }
+        if (read_ok_out && hasEprPdo()) {
+            ESP_LOGI(TAG, "Wave 2 EPR capabilities %s in %lu ms (%d PDOs total).",
+                     source_label, static_cast<unsigned long>(elapsed_ms()), _pd.getNumPDO());
+            return true;
+        }
+        return false;
+    };
+
+    struct WaitFlagGuard {
+        std::atomic<bool> &flag;
+        explicit WaitFlagGuard(std::atomic<bool> &f) noexcept : flag(f) { flag.store(true); }
+        ~WaitFlagGuard() noexcept { flag.store(false); }
+    } wait_guard(_waiting_for_epr_wave2);
 
     ESP_LOGI(TAG, "Only SPR PDOs detected (%d PDOs); waiting up to %lu ms for Wave 2 EPR NEWPDO...",
              _pd.getNumPDO(), static_cast<unsigned long>(_config.epr_wave2_wait_ms));
-
-    const TickType_t start_tick     = xTaskGetTickCount();
-    const TickType_t deadline_ticks = pdMS_TO_TICKS(_config.epr_wave2_wait_ms);
-    constexpr uint32_t kAbortMask =
-        std::to_underlying(RotoEvent::Fault) | std::to_underlying(RotoEvent::Shutdown);
 
     while (true) {
         if (esp_task_wdt_status(nullptr) == ESP_OK) {
             (void)esp_task_wdt_reset();
         }
-        if (_fault_active.load() || _shutdown_requested.load()) {
+        if (aborted()) {
             return false;
         }
 
@@ -629,7 +668,6 @@ bool RotoPDController::waitForEprWave2IfNeeded()
         const TickType_t remaining_ticks = deadline_ticks - elapsed_ticks;
 
         uint32_t notified_bits = 0;
-        constexpr uint32_t kStaleBits = std::to_underlying(RotoEvent::Ready);
         const BaseType_t res = xTaskNotifyWait(
             kStaleBits,
             std::to_underlying(RotoEvent::NewPdo) | kStaleBits,
@@ -641,48 +679,45 @@ bool RotoPDController::waitForEprWave2IfNeeded()
             xTaskNotify(xTaskGetCurrentTaskHandle(), notified_bits & kAbortMask, eSetBits);
             return false;
         }
-        if (_fault_active.load() || _shutdown_requested.load()) {
+        if (aborted()) {
             return false;
         }
-
         if (res != pdTRUE) {
             break;
         }
 
         if (hasFlag(notified_bits, RotoEvent::NewPdo)) {
-            const bool read_ok = _pd.readSourceCapabilities() || _pd.readSourceCapabilities();
-            if (_fault_active.load() || _shutdown_requested.load()) {
-                return false;
-            }
-            if (read_ok && hasEprPdo()) {
-                const uint32_t waited_ms = static_cast<uint32_t>(pdTICKS_TO_MS(xTaskGetTickCount() - start_tick));
-                ESP_LOGI(TAG, "Wave 2 EPR capabilities received via NEWPDO in %lu ms (%d PDOs total).",
-                         static_cast<unsigned long>(waited_ms), _pd.getNumPDO());
+            bool read_ok = false;
+            if (refresh_and_check_epr("received via NEWPDO", read_ok)) {
                 return true;
+            }
+            if (aborted()) {
+                return false;
             }
         }
     }
 
     // Final register check in case SRC_EPR_PDOx populated while NEWPDO was cleared during begin()
-    const bool final_read_ok = _pd.readSourceCapabilities();
-    if (_fault_active.load() || _shutdown_requested.load()) {
-        return false;
-    }
-    if (final_read_ok && hasEprPdo()) {
-        const uint32_t waited_ms = static_cast<uint32_t>(pdTICKS_TO_MS(xTaskGetTickCount() - start_tick));
-        ESP_LOGI(TAG, "Wave 2 EPR capabilities confirmed at end of wait (%lu ms, %d PDOs total).",
-                 static_cast<unsigned long>(waited_ms), _pd.getNumPDO());
+    bool final_read_ok = false;
+    if (refresh_and_check_epr("confirmed at end of wait", final_read_ok)) {
         return true;
     }
+    if (aborted()) {
+        return false;
+    }
+    if (!final_read_ok) {
+        ESP_LOGE(TAG, "Failed to read source capabilities after Wave 2 wait (%lu ms); refusing SPR fallback.",
+                 static_cast<unsigned long>(elapsed_ms()));
+        return false;
+    }
 
-    const uint32_t waited_ms = static_cast<uint32_t>(pdTICKS_TO_MS(xTaskGetTickCount() - start_tick));
     const uint8_t opmode_val = _pd.tryReadOpMode().value_or(0);
     const uint8_t pdcfg_val  = _pd.tryReadPdConfig().value_or(0);
-    if (_fault_active.load() || _shutdown_requested.load()) {
+    if (aborted()) {
         return false;
     }
     ESP_LOGI(TAG, "No EPR PDOs received within %lu ms (OPMODE=0x%02X, PDCONFIG=0x%02X); proceeding with SPR capabilities (%d PDOs).",
-             static_cast<unsigned long>(waited_ms),
+             static_cast<unsigned long>(elapsed_ms()),
              opmode_val,
              pdcfg_val,
              _pd.getNumPDO());
