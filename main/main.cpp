@@ -17,11 +17,16 @@ extern "C" void app_main(void)
     // 1. Platform hardware initialization: Disable wireless radio peripherals (SRP)
     EspRadio::disableAll();
 
-    // 1b. Status LED initialization (GPIO 2 red LED, normally OFF)
+    // Deferred status LED instance (GPIO 2 red LED, normally OFF).
+    // Initialized AFTER boot lockout so CMD_SYSTEM=0x11 and VSELMIN=9000 mV run first.
     static StatusLed status_led;
-    if (const esp_err_t led_err = status_led.begin(); led_err != ESP_OK) {
-        ESP_LOGW(TAG, "Status LED unavailable: %s", esp_err_to_name(led_err));
-    }
+    const auto ensure_status_led = []() {
+        if (!status_led.isInitialized()) {
+            if (const esp_err_t led_err = status_led.begin(); led_err != ESP_OK) {
+                ESP_LOGW(TAG, "Status LED unavailable: %s", esp_err_to_name(led_err));
+            }
+        }
+    };
 
     // 2. Bus hardware initialization: Initialize shared TwoWire I2C bus
     // This bus is shared between RotoPD (0x52) and future peripherals (e.g. screen at 0x3C)
@@ -29,6 +34,7 @@ extern "C" void app_main(void)
              ROTOPD_I2C_SDA_GPIO, ROTOPD_I2C_SCL_GPIO, ROTOPD_I2C_FREQ_HZ);
     if (!Wire.begin(ROTOPD_I2C_SDA_GPIO, ROTOPD_I2C_SCL_GPIO, ROTOPD_I2C_FREQ_HZ)) {
         ESP_LOGE(TAG, "Failed to initialize shared TwoWire I2C bus!");
+        ensure_status_led();
         status_led.setState(StatusLedState::InitError);
         return;
     }
@@ -46,9 +52,13 @@ extern "C" void app_main(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start RotoPD Controller: %s", esp_err_to_name(err));
         controller.stop();
+        ensure_status_led();
         status_led.setState(StatusLedState::InitError);
         return;
     }
+
+    // Initialize status LED now that boot safety lockout has been programmed and verified
+    ensure_status_led();
 
     // 4. Host UART1 control & telemetry service (Raspberry Pi 4)
     const UartControlConfig uart_config{};
@@ -63,6 +73,7 @@ extern "C" void app_main(void)
     if (uart_err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start UART Control Service: %s", esp_err_to_name(uart_err));
         controller.stop();
+        ensure_status_led();
         status_led.setState(StatusLedState::InitError);
         return;
     }

@@ -30,17 +30,11 @@ constexpr std::array<blink_step_t, 3> kFastBlinkSteps = {{
     {LED_BLINK_LOOP, 0,             0},
 }};
 
-// Init error: solid ON
-constexpr std::array<blink_step_t, 2> kSolidOnSteps = {{
-    {LED_BLINK_HOLD, LED_STATE_ON, 0},
-    {LED_BLINK_STOP, 0,            0},
-}};
-
 // Priority order matches blink type indices (higher index = higher priority in led_indicator)
-std::array<const blink_step_t *, 3> kBlinkLists = {{
+// InitError (solid ON) is driven directly via led_indicator_set_on_off(_handle, true).
+std::array<const blink_step_t *, 2> kBlinkLists = {{
     kDoubleBlinkSteps.data(), // 0: Lockout
     kFastBlinkSteps.data(),   // 1: Fault
-    kSolidOnSteps.data(),     // 2: InitError
 }};
 
 } // namespace
@@ -60,7 +54,7 @@ int StatusLed::patternForState(const StatusLedState state) noexcept
     switch (state) {
         case StatusLedState::Lockout:   return kBlinkDoubleBlink;
         case StatusLedState::Fault:     return kBlinkFastBlink;
-        case StatusLedState::InitError: return kBlinkSolidOn;
+        case StatusLedState::InitError: return -1;
         case StatusLedState::Off:       return -1;
     }
     return -1;
@@ -89,8 +83,14 @@ esp_err_t StatusLed::begin()
         return err;
     }
 
+    const esp_err_t off_err = led_indicator_set_on_off(_handle, false);
+    if (off_err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to force status LED OFF on init: %s", esp_err_to_name(off_err));
+        (void)led_indicator_delete(_handle);
+        _handle = nullptr;
+        return off_err;
+    }
     _state.store(StatusLedState::Off, std::memory_order_release);
-    (void)led_indicator_set_on_off(_handle, false);
 
     ESP_LOGI(TAG, "Status LED initialized on GPIO%d (active-%s, default OFF).",
              static_cast<int>(_config.gpio_num),
@@ -129,10 +129,13 @@ void StatusLed::setState(const StatusLedState state) noexcept
     }
 
     const int next_pattern = patternForState(state);
-    if (next_pattern >= 0) {
-        (void)led_indicator_start(_handle, next_pattern);
-    } else {
-        (void)led_indicator_set_on_off(_handle, false);
+    const esp_err_t err = (next_pattern >= 0)
+        ? led_indicator_start(_handle, next_pattern)
+        : led_indicator_set_on_off(_handle, state == StatusLedState::InitError);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "LED transition to %u failed: %s",
+                 static_cast<unsigned>(state), esp_err_to_name(err));
+        return;
     }
     _state.store(state, std::memory_order_release);
 }

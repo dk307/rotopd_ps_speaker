@@ -44,7 +44,8 @@ public:
         return _state.load(std::memory_order_acquire);
     }
 
-    [[nodiscard]] bool isInitialized() const noexcept {
+    [[nodiscard]] bool isInitialized() const {
+        std::lock_guard<std::mutex> lock(_mutex);
         return _handle != nullptr;
     }
 
@@ -56,7 +57,6 @@ private:
 
     static constexpr int kBlinkDoubleBlink = 0;
     static constexpr int kBlinkFastBlink   = 1;
-    static constexpr int kBlinkSolidOn     = 2;
 
     [[nodiscard]] static int patternForState(StatusLedState state) noexcept;
 };
