@@ -1,0 +1,5 @@
+dependencies:
+  espressif/led_indicator:
+    version: "^2.1.2"
+    rules:
+      - if: "target != linux"

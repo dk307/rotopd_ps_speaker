@@ -46,6 +46,7 @@ struct RotoPDTelemetry {
     float power_w = 0.0f;
     bool output_enabled = false;
     bool fault_active = false;
+    bool power_off_latched = false;
     bool avs_active = false;
     bool pps_active = false;
     bool negotiation_ready = false;
@@ -190,6 +191,7 @@ private:
     }
     [[nodiscard]] bool tryEnableWithRetry();
     void latchFaultAndIsolate();
+    void invokeTelemetryCallback() const;
     void notifySafetyScheduleChanged() noexcept;
     esp_err_t initGpioInterrupt();
 };

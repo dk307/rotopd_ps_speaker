@@ -12,6 +12,7 @@
 #include "AP33772S.h"
 #include "PowerNegotiator.h"
 #include "RotoPDController.h"
+#include "StatusLedPolicy.h"
 #include "UartProtocol.h"
 #include "Wire.h"
 #include "ap33772s_mock.h"
@@ -1227,6 +1228,56 @@ static void test_controller_cold_boot_waits_for_epr_wave2(void) {
     ctrl.stop();
 }
 
+static void test_status_led_policy_mapping(void) {
+    // Healthy output ON -> Off
+    {
+        RotoPDTelemetry t{};
+        t.output_enabled = true;
+        t.fault_active = false;
+        t.power_off_latched = false;
+        TEST_ASSERT_EQUAL(static_cast<int>(StatusLedState::Off),
+                          static_cast<int>(evaluateStatusLedState(t)));
+    }
+
+    // Intentional host PWR_OFF / PWR_CYCLE -> Off
+    {
+        RotoPDTelemetry t{};
+        t.output_enabled = false;
+        t.fault_active = false;
+        t.power_off_latched = true;
+        TEST_ASSERT_EQUAL(static_cast<int>(StatusLedState::Off),
+                          static_cast<int>(evaluateStatusLedState(t)));
+    }
+
+    // No valid PD contract / < 9V lockout -> Lockout
+    {
+        RotoPDTelemetry t{};
+        t.output_enabled = false;
+        t.fault_active = false;
+        t.power_off_latched = false;
+        TEST_ASSERT_EQUAL(static_cast<int>(StatusLedState::Lockout),
+                          static_cast<int>(evaluateStatusLedState(t)));
+    }
+
+    // Hardware fault takes precedence over output_enabled and power_off_latched
+    {
+        RotoPDTelemetry t{};
+        t.output_enabled = false;
+        t.fault_active = true;
+        t.power_off_latched = true;
+        TEST_ASSERT_EQUAL(static_cast<int>(StatusLedState::Fault),
+                          static_cast<int>(evaluateStatusLedState(t)));
+    }
+    {
+        RotoPDTelemetry t{};
+        t.output_enabled = true;
+        t.fault_active = true;
+        t.power_off_latched = false;
+        TEST_ASSERT_EQUAL(static_cast<int>(StatusLedState::Fault),
+                          static_cast<int>(evaluateStatusLedState(t)));
+    }
+}
+
 extern "C" void app_main(void) {
     UNITY_BEGIN();
 
@@ -1261,6 +1312,7 @@ extern "C" void app_main(void) {
     RUN_TEST(test_uart_protocol_framer_and_validation);
     RUN_TEST(test_controller_power_off_latch_blocks_reenable);
     RUN_TEST(test_controller_cold_boot_waits_for_epr_wave2);
+    RUN_TEST(test_status_led_policy_mapping);
 
     const int failures = UNITY_END();
     exit(failures == 0 ? 0 : 1);

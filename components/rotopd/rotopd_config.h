@@ -13,6 +13,8 @@ inline constexpr i2c_port_t ROTOPD_I2C_PORT          = I2C_NUM_0;
 inline constexpr gpio_num_t ROTOPD_I2C_SDA_GPIO      = GPIO_NUM_10;    // J4 Pin 4 (SDA_3V3)
 inline constexpr gpio_num_t ROTOPD_I2C_SCL_GPIO      = GPIO_NUM_11;    // J4 Pin 5 (SCL_3V3)
 inline constexpr gpio_num_t ROTOPD_INT_GPIO          = GPIO_NUM_12;    // J4 Pin 3 (PD_INT_3V - Active HIGH)
+inline constexpr gpio_num_t ROTOPD_STATUS_LED_GPIO   = GPIO_NUM_2;     // Red status LED (normally OFF)
+inline constexpr bool       ROTOPD_STATUS_LED_ACTIVE_HIGH = true;      // Active-HIGH GPIO drive
 inline constexpr uint32_t   ROTOPD_I2C_FREQ_HZ       = 100'000;        // 100 kHz
 
 // =============================================================================
