@@ -193,5 +193,6 @@ private:
     void latchFaultAndIsolate();
     void invokeTelemetryCallback() const;
     void notifySafetyScheduleChanged() noexcept;
+    esp_err_t configureIntGpioPin();
     esp_err_t initGpioInterrupt();
 };

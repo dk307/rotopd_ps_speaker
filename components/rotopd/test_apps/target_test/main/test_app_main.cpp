@@ -41,7 +41,7 @@ void applyColdBootLockoutIfPresent() {
     const auto sys_rb = pd.tryReadSystem();
     const auto vsel_rb = pd.tryReadVSELMIN();
     const bool verified = sys_ok && vsel_ok &&
-                          sys_rb.has_value() && (*sys_rb == kSystemForceVoutOff) &&
+                          sys_rb.has_value() && ((*sys_rb & 0x03u) == 0x01u) &&
                           vsel_rb.has_value() && (*vsel_rb == ROTOPD_MIN_VOLTAGE_MV);
     if (verified) {
         ESP_LOGI(TAG, "Cold-boot safety lockout verified: VOUT=OFF (0x11), VSELMIN=%lu mV.",

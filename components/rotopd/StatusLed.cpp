@@ -30,11 +30,11 @@ constexpr std::array<blink_step_t, 3> kFastBlinkSteps = {{
     {LED_BLINK_LOOP, 0,             0},
 }};
 
-// Priority order matches blink type indices (higher index = higher priority in led_indicator)
+// Priority order matches blink type indices (lower index = higher priority in led_indicator)
 // InitError (solid ON) is driven directly via led_indicator_set_on_off(_handle, true).
 std::array<const blink_step_t *, 2> kBlinkLists = {{
-    kDoubleBlinkSteps.data(), // 0: Lockout
-    kFastBlinkSteps.data(),   // 1: Fault
+    kFastBlinkSteps.data(),   // 0: Fault (highest priority)
+    kDoubleBlinkSteps.data(), // 1: Lockout
 }};
 
 } // namespace
@@ -124,8 +124,9 @@ void StatusLed::setState(const StatusLedState state) noexcept
     }
 
     const int prev_pattern = patternForState(prev);
+    bool prev_stopped = false;
     if (prev_pattern >= 0) {
-        (void)led_indicator_stop(_handle, prev_pattern);
+        prev_stopped = (led_indicator_stop(_handle, prev_pattern) == ESP_OK);
     }
 
     const int next_pattern = patternForState(state);
@@ -135,6 +136,9 @@ void StatusLed::setState(const StatusLedState state) noexcept
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "LED transition to %u failed: %s",
                  static_cast<unsigned>(state), esp_err_to_name(err));
+        if (prev_stopped) {
+            _state.store(StatusLedState::Off, std::memory_order_release);
+        }
         return;
     }
     _state.store(state, std::memory_order_release);

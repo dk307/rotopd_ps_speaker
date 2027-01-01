@@ -15,9 +15,12 @@ PowerNegotiator::PowerNegotiator(AP33772S &pd, const NegotiationConfig &config)
 void PowerNegotiator::setConfig(const NegotiationConfig &cfg) noexcept
 {
     _config = cfg;
-    _config.target_voltage_mv = std::clamp(_config.target_voltage_mv, kAbsoluteMinVoltageMv, kAbsoluteMaxVoltageMv);
-    _config.min_voltage_mv    = std::max(_config.min_voltage_mv, kAbsoluteMinVoltageMv);
-    _config.max_voltage_mv    = std::min(_config.max_voltage_mv, kAbsoluteMaxVoltageMv);
+    _config.min_voltage_mv    = std::clamp(_config.min_voltage_mv, kAbsoluteMinVoltageMv, kAbsoluteMaxVoltageMv);
+    _config.max_voltage_mv    = std::clamp(_config.max_voltage_mv, kAbsoluteMinVoltageMv, kAbsoluteMaxVoltageMv);
+    if (_config.min_voltage_mv > _config.max_voltage_mv) {
+        _config.max_voltage_mv = _config.min_voltage_mv;
+    }
+    _config.target_voltage_mv = std::clamp(_config.target_voltage_mv, _config.min_voltage_mv, _config.max_voltage_mv);
 }
 
 uint32_t PowerNegotiator::calculateSafeCurrent(const uint32_t voltage_mv, const uint32_t advertised_max_ma) const noexcept
@@ -25,7 +28,7 @@ uint32_t PowerNegotiator::calculateSafeCurrent(const uint32_t voltage_mv, const 
     uint32_t target_ma = std::min(advertised_max_ma, _config.max_current_ma);
     if (voltage_mv > 0) {
         const uint64_t max_ma_by_power = (static_cast<uint64_t>(_config.max_power_w) * 1'000'000ULL) / voltage_mv;
-        target_ma = std::min(target_ma, static_cast<uint32_t>(max_ma_by_power));
+        target_ma = static_cast<uint32_t>(std::min<uint64_t>(target_ma, max_ma_by_power));
     }
     return target_ma;
 }
@@ -114,15 +117,22 @@ bool PowerNegotiator::waitForContractSettling(
         }
 
         if (use_interrupts) {
-            uint32_t notified_bits = 0;
-            // Clear all observed bits so NewPdo does not cause a busy-spin; re-post once on return
-            const BaseType_t res = xTaskNotifyWait(
-                0,
-                std::to_underlying(RotoEvent::Ready) | kPreserveMask,
-                &notified_bits,
-                pdMS_TO_TICKS(kSettlePollIntervalMs)
-            );
-            if (res == pdTRUE) {
+            const TickType_t poll_start = xTaskGetTickCount();
+            const TickType_t poll_ticks = pdMS_TO_TICKS(kSettlePollIntervalMs);
+            while (true) {
+                const TickType_t poll_elapsed = xTaskGetTickCount() - poll_start;
+                const TickType_t remaining_poll = (poll_elapsed >= poll_ticks) ? 0 : (poll_ticks - poll_elapsed);
+                uint32_t notified_bits = 0;
+                // Clear all observed bits so NewPdo does not cause a busy-spin; re-post once on return
+                const BaseType_t res = xTaskNotifyWait(
+                    0,
+                    std::to_underlying(RotoEvent::Ready) | kPreserveMask,
+                    &notified_bits,
+                    remaining_poll
+                );
+                if (res != pdTRUE) {
+                    break;
+                }
                 saved_events |= (notified_bits & kPreserveMask);
                 if (notified_bits & (std::to_underlying(RotoEvent::Fault) | std::to_underlying(RotoEvent::Shutdown))) {
                     ESP_LOGE(TAG, "Aborting contract settling: Fault/Shutdown notification received.");
@@ -133,6 +143,10 @@ bool PowerNegotiator::waitForContractSettling(
                     ready_seen = true;
                     ESP_LOGD(TAG, "Hardware READY interrupt received for target %lu mV.",
                              static_cast<unsigned long>(target_voltage_mv));
+                    break;
+                }
+                if (remaining_poll == 0) {
+                    break;
                 }
             }
         } else {
@@ -409,42 +423,71 @@ bool PowerNegotiator::negotiate(
     ESP_LOGI(TAG, " HIGHEST VOLTAGE FIRST POLICY: Exhaustively seeking highest voltage <= target.");
     ESP_LOGI(TAG, "==================================================");
 
-    logDetectedProfiles();
+    constexpr uint32_t kMaxNewPdoRestarts = 2;
+    for (uint32_t pass = 0; pass <= kMaxNewPdoRestarts; ++pass) {
+        logDetectedProfiles();
 
-    const CandidateList candidates = buildCandidateList();
-    if (candidates.empty()) {
-        const uint32_t v_current = _pd.tryReadVoltage().value_or(0);
-        avs_active.store(false);
-        _pd.clearActiveApdo();
-        clearActiveContract();
-        ESP_LOGE(TAG, "FATAL: No advertised PDO meets minimum requirement (>= %.1fV). Current VBUS: %lu mV. VOUT switch will remain OFF.",
-                 static_cast<float>(_config.min_voltage_mv) / 1000.0f,
-                 static_cast<unsigned long>(v_current));
-        return false;
-    }
-
-    ESP_LOGI(TAG, "Found %zu eligible candidates. Ranked order (Highest Voltage First):", candidates.count);
-    for (size_t i = 0; i < candidates.count; ++i) {
-        const auto &c = candidates.items[i];
-        ESP_LOGI(TAG, "  Rank #%zu: PDO #%d -> %.1fV (%lu mV) @ %lu mA (%s %s)",
-                 i + 1,
-                 c.entry.index,
-                 static_cast<float>(c.target_voltage_mv) / 1000.0f,
-                 static_cast<unsigned long>(c.target_voltage_mv),
-                 static_cast<unsigned long>(c.target_current_ma),
-                 c.entry.is_epr ? "EPR" : "SPR",
-                 c.entry.is_apdo ? (c.entry.is_epr ? "AVS" : "PPS") : "Fixed");
-    }
-
-    for (const auto &cand : candidates.active()) {
-        if (esp_task_wdt_status(nullptr) == ESP_OK) {
-            (void)esp_task_wdt_reset();
+        const CandidateList candidates = buildCandidateList();
+        if (candidates.empty()) {
+            const uint32_t v_current = _pd.tryReadVoltage().value_or(0);
+            avs_active.store(false);
+            _pd.clearActiveApdo();
+            clearActiveContract();
+            ESP_LOGE(TAG, "FATAL: No advertised PDO meets minimum requirement (>= %.1fV). Current VBUS: %lu mV. VOUT switch will remain OFF.",
+                     static_cast<float>(_config.min_voltage_mv) / 1000.0f,
+                     static_cast<unsigned long>(v_current));
+            return false;
         }
-        if (fault_active.load() || (shutdown_requested != nullptr && shutdown_requested->load())) {
+
+        ESP_LOGI(TAG, "Found %zu eligible candidates. Ranked order (Highest Voltage First):", candidates.count);
+        for (size_t i = 0; i < candidates.count; ++i) {
+            const auto &c = candidates.items[i];
+            ESP_LOGI(TAG, "  Rank #%zu: PDO #%d -> %.1fV (%lu mV) @ %lu mA (%s %s)",
+                     i + 1,
+                     c.entry.index,
+                     static_cast<float>(c.target_voltage_mv) / 1000.0f,
+                     static_cast<unsigned long>(c.target_voltage_mv),
+                     static_cast<unsigned long>(c.target_current_ma),
+                     c.entry.is_epr ? "EPR" : "SPR",
+                     c.entry.is_apdo ? (c.entry.is_epr ? "AVS" : "PPS") : "Fixed");
+        }
+
+        bool restart_for_newpdo = false;
+        for (const auto &cand : candidates.active()) {
+            if (esp_task_wdt_status(nullptr) == ESP_OK) {
+                (void)esp_task_wdt_reset();
+            }
+            if (fault_active.load() || (shutdown_requested != nullptr && shutdown_requested->load())) {
+                break;
+            }
+            if (attemptCandidate(cand, use_interrupts, vout_isolated, avs_active, negotiation_ready, fault_active, shutdown_requested)) {
+                return true;
+            }
+
+            // Never fall through to a stale PDO index if the charger re-advertised capabilities mid-negotiation
+            if (use_interrupts) {
+                uint32_t pending_bits = 0;
+                const BaseType_t has_pending = xTaskNotifyWait(0, std::to_underlying(RotoEvent::NewPdo), &pending_bits, 0);
+                const uint32_t non_newpdo_bits = pending_bits & ~std::to_underlying(RotoEvent::NewPdo);
+                if (has_pending == pdTRUE && non_newpdo_bits != 0) {
+                    xTaskNotify(xTaskGetCurrentTaskHandle(), non_newpdo_bits, eSetBits);
+                }
+                if (has_pending == pdTRUE && (pending_bits & std::to_underlying(RotoEvent::NewPdo)) != 0) {
+                    if (pass < kMaxNewPdoRestarts && _pd.readSourceCapabilities()) {
+                        ESP_LOGI(TAG, "NEWPDO arrived during negotiation; refreshing PDO table (pass %lu/%lu).",
+                                 static_cast<unsigned long>(pass + 1),
+                                 static_cast<unsigned long>(kMaxNewPdoRestarts));
+                        restart_for_newpdo = true;
+                    } else {
+                        xTaskNotify(xTaskGetCurrentTaskHandle(), std::to_underlying(RotoEvent::NewPdo), eSetBits);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (!restart_for_newpdo) {
             break;
-        }
-        if (attemptCandidate(cand, use_interrupts, vout_isolated, avs_active, negotiation_ready, fault_active, shutdown_requested)) {
-            return true;
         }
     }
 

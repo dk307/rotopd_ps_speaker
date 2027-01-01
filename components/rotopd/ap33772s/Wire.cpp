@@ -34,7 +34,7 @@ TwoWire::~TwoWire()
         i2c_del_master_bus(_bus_handle);
         _bus_handle = nullptr;
     }
-    _initialized = false;
+    _initialized.store(false, std::memory_order_release);
     unlockBus();
 
     if (_mutex) {
@@ -61,7 +61,7 @@ bool TwoWire::begin(const int sda, const int scl, const uint32_t frequency, cons
 {
     lockBus();
 
-    if (_initialized) {
+    if (_initialized.load(std::memory_order_acquire)) {
         unlockBus();
         return true;
     }
@@ -88,7 +88,7 @@ bool TwoWire::begin(const int sda, const int scl, const uint32_t frequency, cons
         return false;
     }
 
-    _initialized = true;
+    _initialized.store(true, std::memory_order_release);
     ESP_LOGI(TAG, "I2C Master initialized: SDA=GPIO%d, SCL=GPIO%d @ %lu Hz", _sda_pin, _scl_pin, (unsigned long)_frequency);
     unlockBus();
     return true;
@@ -178,7 +178,7 @@ uint8_t TwoWire::endTransmission(bool sendStop)
     (void)sendStop;
     lockBus();
 
-    if (!_initialized) {
+    if (!_initialized.load(std::memory_order_acquire)) {
         begin();
     }
 
@@ -219,12 +219,17 @@ uint8_t TwoWire::requestFrom(uint8_t address, size_t quantity, bool sendStop)
     (void)sendStop;
     lockBus();
 
-    if (!_initialized) {
+    if (!_initialized.load(std::memory_order_acquire)) {
         begin();
     }
 
     _rx_index = 0;
     _rx_len = 0;
+
+    if (quantity == 0) {
+        unlockBus();
+        return 0;
+    }
 
     i2c_master_dev_handle_t dev = getDeviceHandle(address);
     if (!dev) {
@@ -273,7 +278,7 @@ bool TwoWire::writeBytes(const uint8_t address, const std::span<const uint8_t> t
     }
 
     lockBus();
-    if (!_initialized) {
+    if (!_initialized.load(std::memory_order_acquire)) {
         begin();
     }
 
@@ -304,7 +309,7 @@ bool TwoWire::writeRead(const uint8_t address, const std::span<const uint8_t> tx
     }
 
     lockBus();
-    if (!_initialized) {
+    if (!_initialized.load(std::memory_order_acquire)) {
         begin();
     }
 
@@ -336,7 +341,7 @@ bool TwoWire::writeRead(const uint8_t address, const std::span<const uint8_t> tx
 bool TwoWire::probe(const uint8_t address, const int timeout_ms)
 {
     lockBus();
-    if (!_initialized || !_bus_handle) {
+    if (!_initialized.load(std::memory_order_acquire) || !_bus_handle) {
         unlockBus();
         return false;
     }
@@ -357,7 +362,7 @@ bool TwoWire::probe(const uint8_t address, const int timeout_ms)
 void TwoWire::scanBus()
 {
     lockBus();
-    if (!_initialized || !_bus_handle) {
+    if (!_initialized.load(std::memory_order_acquire) || !_bus_handle) {
         ESP_LOGW(TAG, "I2C scan skipped: bus not initialized.");
         unlockBus();
         return;

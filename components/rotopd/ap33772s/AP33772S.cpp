@@ -265,7 +265,7 @@ bool AP33772S::setNTC(const uint16_t tr25, const uint16_t tr50, const uint16_t t
     return write_if_needed(CMD_TR25, tr25, true) &&
            write_if_needed(CMD_TR50, tr50, true) &&
            write_if_needed(CMD_TR75, tr75, true) &&
-           write_if_needed(CMD_TR100, tr100, false);
+           write_if_needed(CMD_TR100, tr100, true);
 }
 
 std::optional<int> AP33772S::tryReadTemp()

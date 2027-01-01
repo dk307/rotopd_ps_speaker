@@ -78,6 +78,8 @@ esp_err_t UartControlService::initUartHardware()
         return err;
     }
 
+    // Clear _pins_isolated BEFORE uart_set_pin() so partial pin setup is always floated on failure
+    _pins_isolated.store(false);
     err = uart_set_pin(_config.port, _config.tx_gpio, _config.rx_gpio, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "uart_set_pin(TX=%d, RX=%d) failed: %s",
@@ -93,13 +95,12 @@ esp_err_t UartControlService::initUartHardware()
     }
     _framer.reset();
     _uart_active.store(true);
-    _pins_isolated.store(false);
     return ESP_OK;
 }
 
 esp_err_t UartControlService::begin()
 {
-    if (_running.load()) {
+    if (_running.load(std::memory_order_acquire)) {
         return ESP_OK;
     }
     if (!_callbacks.power_off) {
@@ -121,7 +122,8 @@ esp_err_t UartControlService::begin()
     _power_off_deadline_tick = 0;
     _power_cycle_off_s = 0;
     xEventGroupClearBits(_exit_event_group, kTaskExitedBit | kStopRequestedBit);
-    _running.store(true);
+    _running.store(true, std::memory_order_release);
+    _task_created.store(true, std::memory_order_release);
 
     const BaseType_t created = xTaskCreatePinnedToCore(
         taskTrampoline,
@@ -134,7 +136,8 @@ esp_err_t UartControlService::begin()
     );
     if (created != pdPASS) {
         ESP_LOGE(TAG, "Failed to create rotopd_uart task!");
-        _running.store(false);
+        _task_created.store(false, std::memory_order_release);
+        _running.store(false, std::memory_order_release);
         (void)deinitUartAndFloatPins();
         return ESP_ERR_NO_MEM;
     }
@@ -146,11 +149,12 @@ esp_err_t UartControlService::begin()
 
 void UartControlService::stop()
 {
-    if (!_running.exchange(false)) {
+    _running.store(false, std::memory_order_release);
+    if (!_task_created.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
 
-    _shutdown_requested.store(true);
+    _shutdown_requested.store(true, std::memory_order_release);
     xEventGroupSetBits(_exit_event_group, kStopRequestedBit);
     postWakeEvent();
 
@@ -289,9 +293,17 @@ bool UartControlService::deinitUartAndFloatPins()
         return true;
     }
 
+    if (_config.tx_gpio < GPIO_NUM_0 || _config.tx_gpio >= GPIO_NUM_MAX ||
+        _config.rx_gpio < GPIO_NUM_0 || _config.rx_gpio >= GPIO_NUM_MAX) {
+        ESP_LOGE(TAG, "Invalid UART GPIOs (%d, %d); cannot configure high-Z.",
+                 static_cast<int>(_config.tx_gpio), static_cast<int>(_config.rx_gpio));
+        return false;
+    }
+
     // Strict back-power prevention: float both TX and RX as high-Z inputs with no pulls
     const gpio_config_t pin_cfg{
-        .pin_bit_mask = (1ULL << _config.tx_gpio) | (1ULL << _config.rx_gpio),
+        .pin_bit_mask = (1ULL << static_cast<uint32_t>(_config.tx_gpio)) |
+                        (1ULL << static_cast<uint32_t>(_config.rx_gpio)),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -327,6 +339,7 @@ bool UartControlService::executePowerOffSequence()
     if (!cut_ok) {
         ESP_LOGE(TAG, "Immediate VOUT isolation failed during %s; controller keeps isolation pending for retry.",
                  is_cycle ? "PWR_CYCLE" : "PWR_OFF");
+        _power_off_state.store(PowerOffState::Executed, std::memory_order_release);
         return false;
     }
 

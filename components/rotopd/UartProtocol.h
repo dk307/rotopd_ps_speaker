@@ -138,6 +138,7 @@ public:
      */
     void reset() noexcept {
         _in_frame = false;
+        _saw_cr = false;
         _len = 0;
     }
 
@@ -151,6 +152,7 @@ private:
     std::array<char, ROTOPD_UART_MAX_LINE_LEN> _buf{};
     size_t _len = 0;
     bool _in_frame = false;
+    bool _saw_cr = false;
 };
 
 } // namespace UartProtocol

@@ -97,6 +97,7 @@ private:
     uint32_t _power_cycle_off_s = 0;
 
     std::atomic<bool> _running{false};
+    std::atomic<bool> _task_created{false};
     std::atomic<bool> _uart_active{false};
     std::atomic<bool> _pins_isolated{false};
     std::atomic<bool> _shutdown_requested{false};
