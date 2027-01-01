@@ -126,9 +126,12 @@ void StatusLed::setState(const StatusLedState state) noexcept
     }
 
     const int prev_pattern = patternForState(prev);
-    bool prev_stopped = false;
+    bool prev_stopped = true;
     if (prev_pattern >= 0) {
         prev_stopped = (led_indicator_stop(_handle, prev_pattern) == ESP_OK);
+        if (!prev_stopped) {
+            ESP_LOGW(TAG, "Failed to stop previous LED pattern %d; state will be re-verified.", prev_pattern);
+        }
     }
 
     const int next_pattern = patternForState(state);
@@ -138,11 +141,11 @@ void StatusLed::setState(const StatusLedState state) noexcept
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "LED transition to %u failed: %s",
                  static_cast<unsigned>(state), esp_err_to_name(err));
-        if (prev_stopped) {
+        if (prev_pattern >= 0) {
             _state_known = false;
         }
         return;
     }
     _state.store(state, std::memory_order_release);
-    _state_known = true;
+    _state_known = prev_stopped;
 }

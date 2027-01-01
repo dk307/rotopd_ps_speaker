@@ -76,6 +76,7 @@ private:
         Idle,
         Armed,
         HoldingOff,
+        IsolationPending,
         Executed,
     };
 

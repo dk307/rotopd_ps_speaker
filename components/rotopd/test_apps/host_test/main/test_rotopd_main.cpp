@@ -348,7 +348,6 @@ static void test_negotiator_fallback_when_top_candidate_rejected(void) {
 // =============================================================================
 static void test_controller_boot_lockout_isr_and_fault_isolation(void) {
     auto &mock = Ap33772sMock::instance();
-    mock.loadStandardCharger();
     mock.setVoltageMv(24'000);
     mock.setVreqMv(24'000);
     mock.setCurrentMa(1'000);
@@ -384,6 +383,7 @@ static void test_controller_boot_lockout_isr_and_fault_isolation(void) {
     TEST_ASSERT_EQUAL_INT(GPIO_PULLDOWN_ENABLE, mock.lastGpioConfig().pull_down_en);
 
     // 3. Deliver NEWPDO via real GPIO ISR -> controller negotiates 24V
+    mock.loadStandardCharger();
     mock.raiseInterrupt(std::to_underlying(Ap33772Mask::NewPdo));
     for (int i = 0; i < 40 && !ctrl.isOutputEnabled(); ++i) {
         vTaskDelay(pdMS_TO_TICKS(25));

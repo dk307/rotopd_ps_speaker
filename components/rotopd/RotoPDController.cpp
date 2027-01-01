@@ -127,6 +127,7 @@ void RotoPDController::appTaskTrampoline(void *arg)
 
 esp_err_t RotoPDController::begin()
 {
+    std::lock_guard<std::mutex> lifecycle_lock(_lifecycle_mutex);
     if (_running.load(std::memory_order_acquire)) {
         return ESP_OK;
     }
@@ -299,22 +300,12 @@ esp_err_t RotoPDController::begin()
              static_cast<unsigned long>(*vselmin_rb), *mask_rb, *cfg_rb);
     ESP_LOGI(TAG, "==================================================");
 
-    xEventGroupClearBits(_exit_event_group, kSafetyExitedBit | kAppExitedBit | kRestoreAbortBit);
+    xEventGroupClearBits(_exit_event_group, kSafetyExitedBit | kAppExitedBit | kRestoreAbortBit | kStartupReadyBit);
     xEventGroupSetBits(_exit_event_group, kNegotiationIdleBit);
-    _shutdown_requested.store(false);
-    _power_off_latched.store(false);
-    _isolation_pending.store(false);
-    _enable_retry_pending.store(false);
-    _negotiation_ready.store(false);
-    _negotiation_in_progress.store(false);
-    _new_pdo_received.store(false);
-    _waiting_for_epr_wave2.store(false);
-    _avs_active.store(false);
-    _pd.clearActiveApdo();
-    _negotiator.clearActiveContract();
+    resetSessionState();
     _running.store(true, std::memory_order_release);
 
-    // 1. Launch Core 1 Application Task first so _app_task_handle is valid before Safety Task drains PD_INT
+    // 1. Launch Core 1 Application Task first (gated on kStartupReadyBit) so _app_task_handle is valid before Safety Task drains PD_INT
     TaskHandle_t app_h = nullptr;
     const BaseType_t res_app = xTaskCreatePinnedToCore(
         appTaskTrampoline,
@@ -328,7 +319,7 @@ esp_err_t RotoPDController::begin()
     if (res_app != pdPASS) {
         ESP_LOGE(TAG, "Failed to create Application Task on Core %d", _config.app_core_id);
         _running.store(false, std::memory_order_release);
-        xEventGroupSetBits(_exit_event_group, kSafetyExitedBit | kAppExitedBit);
+        xEventGroupSetBits(_exit_event_group, kSafetyExitedBit | kAppExitedBit | kRestoreAbortBit);
         return ESP_FAIL;
     }
     _app_task_handle.store(app_h, std::memory_order_release);
@@ -347,7 +338,7 @@ esp_err_t RotoPDController::begin()
     if (res_safety != pdPASS) {
         ESP_LOGE(TAG, "Failed to create Safety Task on Core %d", _config.safety_core_id);
         xEventGroupSetBits(_exit_event_group, kSafetyExitedBit);
-        stop();
+        stopLocked();
         return ESP_FAIL;
     }
     _safety_task_handle.store(safety_h, std::memory_order_release);
@@ -355,7 +346,7 @@ esp_err_t RotoPDController::begin()
     // 3. Register Active-HIGH PD_INT ISR after both tasks exist
     const esp_err_t err = initGpioInterrupt();
     if (err != ESP_OK) {
-        stop();
+        stopLocked();
         return err;
     }
 
@@ -364,11 +355,35 @@ esp_err_t RotoPDController::begin()
         xTaskNotify(safety_h, std::to_underlying(SafetyEvent::IrqFired), eSetBits);
     }
 
+    // Release Core 1 Application Task now that Core 0 Safety Task and GPIO ISR are fully armed
+    xEventGroupSetBits(_exit_event_group, kStartupReadyBit);
+
     ESP_LOGI(TAG, "RotoPD Controller started successfully on dual cores (Core 0 Safety, Core 1 App).");
     return ESP_OK;
 }
 
+void RotoPDController::resetSessionState() noexcept
+{
+    _shutdown_requested.store(false);
+    _power_off_latched.store(false);
+    _isolation_pending.store(false);
+    _enable_retry_pending.store(false);
+    _negotiation_ready.store(false);
+    _negotiation_in_progress.store(false);
+    _new_pdo_received.store(false);
+    _waiting_for_epr_wave2.store(false);
+    _avs_active.store(false);
+    _pd.clearActiveApdo();
+    _negotiator.clearActiveContract();
+}
+
 void RotoPDController::stop()
+{
+    std::lock_guard<std::mutex> lifecycle_lock(_lifecycle_mutex);
+    stopLocked();
+}
+
+void RotoPDController::stopLocked()
 {
     if (!_running.exchange(false)) return;
     _shutdown_requested.store(true);
@@ -686,9 +701,6 @@ bool RotoPDController::waitForEprWave2IfNeeded()
 {
     constexpr uint32_t kSprMaxFixedVoltageMv = 20'000;
     constexpr uint32_t kCapsReadAttempts     = 2;
-    constexpr uint32_t kAbortMask =
-        std::to_underlying(RotoEvent::Fault) | std::to_underlying(RotoEvent::Shutdown);
-    constexpr uint32_t kStaleBits = std::to_underlying(RotoEvent::Ready);
 
     const auto aborted = [&]() noexcept {
         return _fault_active.load() || _shutdown_requested.load();
@@ -771,27 +783,15 @@ bool RotoPDController::waitForEprWave2IfNeeded()
         }
         const TickType_t remaining_ticks = deadline_ticks - elapsed_ticks;
 
-        uint32_t notified_bits = 0;
-        const BaseType_t res = xTaskNotifyWait(
-            kStaleBits,
-            std::to_underlying(RotoEvent::NewPdo) | kStaleBits,
-            &notified_bits,
-            remaining_ticks
-        );
-
-        // xTaskNotifyWait consumes the task's pending state even for uncleared bits; re-post Fault/Shutdown
-        if ((notified_bits & kAbortMask) != 0) {
-            xTaskNotify(xTaskGetCurrentTaskHandle(), notified_bits & kAbortMask, eSetBits);
+        const auto notified = waitAbortableEvents(std::to_underlying(RotoEvent::NewPdo), remaining_ticks);
+        if (!notified.has_value()) {
             return false;
         }
-        if (aborted()) {
-            return false;
-        }
-        if (res != pdTRUE) {
+        if (*notified == 0) {
             break;
         }
 
-        if (hasFlag(notified_bits, RotoEvent::NewPdo)) {
+        if (hasFlag(*notified, RotoEvent::NewPdo)) {
             const EprRefreshResult r = refresh_and_check_epr("received via NEWPDO");
             if (r == EprRefreshResult::EprFound) {
                 return true;
@@ -834,6 +834,36 @@ bool RotoPDController::waitForEprWave2IfNeeded()
     return true;
 }
 
+std::optional<uint32_t> RotoPDController::waitAbortableEvents(
+    const uint32_t clear_on_exit_mask,
+    const TickType_t timeout_ticks) const noexcept
+{
+    constexpr uint32_t kAbortMask =
+        std::to_underlying(RotoEvent::Fault) | std::to_underlying(RotoEvent::Shutdown);
+    constexpr uint32_t kStaleBits = std::to_underlying(RotoEvent::Ready);
+
+    uint32_t notified_bits = 0;
+    const BaseType_t res = xTaskNotifyWait(
+        kStaleBits,
+        clear_on_exit_mask | kStaleBits,
+        &notified_bits,
+        timeout_ticks
+    );
+
+    // xTaskNotifyWait consumes the task's pending state even for uncleared bits; re-post Fault/Shutdown
+    if ((notified_bits & kAbortMask) != 0) {
+        xTaskNotify(xTaskGetCurrentTaskHandle(), notified_bits & kAbortMask, eSetBits);
+        return std::nullopt;
+    }
+    if (_fault_active.load() || _shutdown_requested.load()) {
+        return std::nullopt;
+    }
+    if (res != pdTRUE) {
+        return 0u;
+    }
+    return notified_bits;
+}
+
 bool RotoPDController::waitForSourceCapabilities(const uint32_t timeout_ms)
 {
     if (_fault_active.load() || _shutdown_requested.load()) {
@@ -867,9 +897,6 @@ bool RotoPDController::waitForSourceCapabilities(const uint32_t timeout_ms)
     if (!caps_found) {
         ESP_LOGI(TAG, "Waiting for Source Capabilities via NEWPDO hardware interrupt (timeout %lu ms)...",
                  static_cast<unsigned long>(timeout_ms));
-        constexpr uint32_t kAbortMask =
-            std::to_underlying(RotoEvent::Fault) | std::to_underlying(RotoEvent::Shutdown);
-        constexpr uint32_t kStaleBits = std::to_underlying(RotoEvent::Ready);
         const TickType_t start_tick     = xTaskGetTickCount();
         const TickType_t deadline_ticks = pdMS_TO_TICKS(timeout_ms);
 
@@ -883,22 +910,14 @@ bool RotoPDController::waitForSourceCapabilities(const uint32_t timeout_ms)
             }
             const TickType_t remaining_ticks = deadline_ticks - elapsed_ticks;
 
-            uint32_t notified_bits = 0;
-            const BaseType_t res = xTaskNotifyWait(
-                kStaleBits,
-                std::to_underlying(RotoEvent::NewPdo) | kStaleBits,
-                &notified_bits,
-                remaining_ticks
-            );
-
-            if ((notified_bits & kAbortMask) != 0) {
-                xTaskNotify(xTaskGetCurrentTaskHandle(), notified_bits & kAbortMask, eSetBits);
+            const auto notified = waitAbortableEvents(std::to_underlying(RotoEvent::NewPdo), remaining_ticks);
+            if (!notified.has_value()) {
                 return false;
             }
-            if (res != pdTRUE) {
+            if (*notified == 0) {
                 break;
             }
-            if (hasFlag(notified_bits, RotoEvent::NewPdo)) {
+            if (hasFlag(*notified, RotoEvent::NewPdo)) {
                 caps_found = try_confirm_caps("received via NEWPDO interrupt");
             }
         }
@@ -1073,13 +1092,18 @@ void RotoPDController::safetyTaskLoop()
         const TickType_t interval = pdMS_TO_TICKS(avs_after ? _config.keepalive_ms : kPpsKeepaliveMs);
         if ((now - last_keepalive_tick) >= interval) {
             last_keepalive_tick = now;
+            if (_fault_active.load() || _negotiation_in_progress.load(std::memory_order_acquire)) {
+                keepalive_armed = false;
+                consecutive_keepalive_fails = 0;
+                continue;
+            }
             const bool refreshed = avs_after ? _pd.refreshAVS() : _pd.refreshPPS();
             if (refreshed) {
                 consecutive_keepalive_fails = 0;
             } else {
                 const bool still_active =
                     !_fault_active.load() &&
-                    !_negotiation_in_progress.load() &&
+                    !_negotiation_in_progress.load(std::memory_order_acquire) &&
                     (avs_after ? _avs_active.load() : _pd.isPPSActive());
                 if (!still_active) {
                     // Keep-alive was intentionally disarmed mid-flight by Core 1 (e.g. NEWPDO transition)
@@ -1118,6 +1142,20 @@ bool RotoPDController::tryEnableWithRetry()
 
 void RotoPDController::appTaskLoop()
 {
+    // Wait until Core 0 Safety Task and PD_INT GPIO ISR are fully armed (or begin() rolls back)
+    const EventBits_t start_bits = xEventGroupWaitBits(
+        _exit_event_group,
+        kStartupReadyBit | kRestoreAbortBit,
+        pdFALSE,
+        pdFALSE,
+        portMAX_DELAY
+    );
+    if ((start_bits & kRestoreAbortBit) != 0 || !_running.load(std::memory_order_acquire)) {
+        xEventGroupSetBits(_exit_event_group, kAppExitedBit);
+        vTaskDelete(nullptr);
+        return;
+    }
+
     ESP_LOGI(TAG, "Application Task active on Core %d (Priority %u)",
              xPortGetCoreID(), static_cast<unsigned>(uxTaskPriorityGet(nullptr)));
 

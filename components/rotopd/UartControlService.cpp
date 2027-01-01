@@ -264,6 +264,9 @@ void UartControlService::handleCommand(const UartProtocol::UartCommand &cmd)
                 case PowerOffState::HoldingOff:
                     status = UartProtocol::PowerOffStatus::HoldingOff;
                     break;
+                case PowerOffState::IsolationPending:
+                    status = UartProtocol::PowerOffStatus::Armed;
+                    break;
                 case PowerOffState::Executed:
                     status = UartProtocol::PowerOffStatus::Executed;
                     break;
@@ -340,7 +343,7 @@ bool UartControlService::executePowerOffSequence()
     if (!cut_ok) {
         ESP_LOGE(TAG, "Immediate VOUT isolation failed during %s; controller keeps isolation pending for retry.",
                  is_cycle ? "PWR_CYCLE" : "PWR_OFF");
-        _power_off_state.store(PowerOffState::Executed, std::memory_order_release);
+        _power_off_state.store(PowerOffState::IsolationPending, std::memory_order_release);
         return false;
     }
 
