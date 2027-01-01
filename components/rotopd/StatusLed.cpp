@@ -91,6 +91,7 @@ esp_err_t StatusLed::begin()
         return off_err;
     }
     _state.store(StatusLedState::Off, std::memory_order_release);
+    _state_known = true;
 
     ESP_LOGI(TAG, "Status LED initialized on GPIO%d (active-%s, default OFF).",
              static_cast<int>(_config.gpio_num),
@@ -109,6 +110,7 @@ void StatusLed::stop()
     (void)led_indicator_delete(_handle);
     _handle = nullptr;
     _state.store(StatusLedState::Off, std::memory_order_release);
+    _state_known = true;
 }
 
 void StatusLed::setState(const StatusLedState state) noexcept
@@ -119,7 +121,7 @@ void StatusLed::setState(const StatusLedState state) noexcept
     }
 
     const StatusLedState prev = _state.load(std::memory_order_acquire);
-    if (prev == state) {
+    if (_state_known && prev == state) {
         return;
     }
 
@@ -137,9 +139,10 @@ void StatusLed::setState(const StatusLedState state) noexcept
         ESP_LOGE(TAG, "LED transition to %u failed: %s",
                  static_cast<unsigned>(state), esp_err_to_name(err));
         if (prev_stopped) {
-            _state.store(StatusLedState::Off, std::memory_order_release);
+            _state_known = false;
         }
         return;
     }
     _state.store(state, std::memory_order_release);
+    _state_known = true;
 }

@@ -86,6 +86,7 @@ private:
     UartControlCallbacks _callbacks;
 
     UartProtocol::UartLineFramer _framer{};
+    mutable std::mutex _lifecycle_mutex;
     mutable std::mutex _queue_mutex;
     QueueHandle_t _uart_queue = nullptr;
     StaticEventGroup_t _exit_event_group_buf{};

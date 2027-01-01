@@ -100,6 +100,7 @@ esp_err_t UartControlService::initUartHardware()
 
 esp_err_t UartControlService::begin()
 {
+    std::lock_guard<std::mutex> lifecycle_lock(_lifecycle_mutex);
     if (_running.load(std::memory_order_acquire)) {
         return ESP_OK;
     }
@@ -123,7 +124,6 @@ esp_err_t UartControlService::begin()
     _power_cycle_off_s = 0;
     xEventGroupClearBits(_exit_event_group, kTaskExitedBit | kStopRequestedBit);
     _running.store(true, std::memory_order_release);
-    _task_created.store(true, std::memory_order_release);
 
     const BaseType_t created = xTaskCreatePinnedToCore(
         taskTrampoline,
@@ -136,11 +136,11 @@ esp_err_t UartControlService::begin()
     );
     if (created != pdPASS) {
         ESP_LOGE(TAG, "Failed to create rotopd_uart task!");
-        _task_created.store(false, std::memory_order_release);
         _running.store(false, std::memory_order_release);
         (void)deinitUartAndFloatPins();
         return ESP_ERR_NO_MEM;
     }
+    _task_created.store(true, std::memory_order_release);
 
     ESP_LOGI(TAG, "UART%d protocol service started (%d 8N1, TX=GPIO%d, RX=GPIO%d, Core %d).",
              _config.port, _config.baud_rate, _config.tx_gpio, _config.rx_gpio, _config.core_id);
@@ -149,6 +149,7 @@ esp_err_t UartControlService::begin()
 
 void UartControlService::stop()
 {
+    std::lock_guard<std::mutex> lifecycle_lock(_lifecycle_mutex);
     _running.store(false, std::memory_order_release);
     if (!_task_created.exchange(false, std::memory_order_acq_rel)) {
         return;

@@ -30,6 +30,7 @@ RotoPDController::RotoPDController(TwoWire &wire, const RotoPDConfig &config)
     _config.keepalive_ms = std::clamp(_config.keepalive_ms, kMinAvsKeepaliveMs, kMaxAvsKeepaliveMs);
     _config.telemetry_ms = std::max(_config.telemetry_ms, kMinTelemetryMs);
     _exit_event_group = xEventGroupCreateStatic(&_exit_event_group_buf);
+    xEventGroupSetBits(_exit_event_group, kNegotiationIdleBit);
 }
 
 RotoPDController::~RotoPDController()
@@ -298,7 +299,8 @@ esp_err_t RotoPDController::begin()
              static_cast<unsigned long>(*vselmin_rb), *mask_rb, *cfg_rb);
     ESP_LOGI(TAG, "==================================================");
 
-    xEventGroupClearBits(_exit_event_group, kSafetyExitedBit | kAppExitedBit);
+    xEventGroupClearBits(_exit_event_group, kSafetyExitedBit | kAppExitedBit | kRestoreAbortBit);
+    xEventGroupSetBits(_exit_event_group, kNegotiationIdleBit);
     _shutdown_requested.store(false);
     _power_off_latched.store(false);
     _isolation_pending.store(false);
@@ -370,6 +372,7 @@ void RotoPDController::stop()
 {
     if (!_running.exchange(false)) return;
     _shutdown_requested.store(true);
+    xEventGroupSetBits(_exit_event_group, kRestoreAbortBit);
 
     gpio_isr_handler_remove(_config.int_gpio);
 
@@ -437,6 +440,7 @@ void RotoPDController::latchFaultAndIsolate()
     _fault_active.store(true);
     _avs_active.store(false);
     _enable_retry_pending.store(false);
+    xEventGroupSetBits(_exit_event_group, kRestoreAbortBit);
     {
         std::lock_guard<std::mutex> lock(_output_state_mutex);
         _pd.clearActiveApdo();
@@ -450,6 +454,17 @@ void RotoPDController::latchFaultAndIsolate()
     }
     if (TaskHandle_t h = _app_task_handle.load(std::memory_order_acquire); h != nullptr) {
         xTaskNotify(h, std::to_underlying(RotoEvent::Fault), eSetBits);
+    }
+}
+
+void RotoPDController::setNegotiationInProgress(const bool active) noexcept
+{
+    std::lock_guard<std::mutex> lock(_output_state_mutex);
+    _negotiation_in_progress.store(active, std::memory_order_release);
+    if (active) {
+        xEventGroupClearBits(_exit_event_group, kNegotiationIdleBit);
+    } else {
+        xEventGroupSetBits(_exit_event_group, kNegotiationIdleBit);
     }
 }
 
@@ -471,27 +486,31 @@ bool RotoPDController::latchPowerOff()
 
 bool RotoPDController::restorePower()
 {
-    // Wait boundedly for any in-flight NEWPDO negotiation to settle so VOUT is never energized mid-slew
-    constexpr uint32_t kRestoreNegoWaitMs   = 1'500;
-    constexpr uint32_t kRestoreNegoPollMs   = 20;
-    const TickType_t wait_start             = xTaskGetTickCount();
-    const TickType_t wait_deadline          = pdMS_TO_TICKS(kRestoreNegoWaitMs);
-    while (_negotiation_in_progress.load()) {
-        if (_fault_active.load() || !_running.load() || _shutdown_requested.load()) {
+    // Event-driven bounded wait for any in-flight NEWPDO negotiation to settle (0 ms wakeup on completion or abort)
+    constexpr uint32_t kRestoreNegoWaitMs = 1'500;
+    if (_negotiation_in_progress.load(std::memory_order_acquire)) {
+        const EventBits_t bits = xEventGroupWaitBits(
+            _exit_event_group,
+            kNegotiationIdleBit | kRestoreAbortBit,
+            pdFALSE,
+            pdFALSE,
+            pdMS_TO_TICKS(kRestoreNegoWaitMs)
+        );
+        if ((bits & kRestoreAbortBit) != 0) {
             ESP_LOGE(TAG, "Refusing to restore VOUT: fault, shutdown, or stopped state active!");
             return false;
         }
-        if ((xTaskGetTickCount() - wait_start) >= wait_deadline) {
+        if ((bits & kNegotiationIdleBit) == 0) {
             ESP_LOGE(TAG, "Refusing to restore VOUT: timed out waiting for active negotiation to settle!");
             return false;
         }
-        vTaskDelay(pdMS_TO_TICKS(kRestoreNegoPollMs));
     }
 
     {
         std::lock_guard<std::mutex> lock(_output_state_mutex);
-        if (_fault_active.load() || !_running.load() || _shutdown_requested.load()) {
-            ESP_LOGE(TAG, "Refusing to restore VOUT: fault, shutdown, or stopped state active!");
+        if (_fault_active.load() || !_running.load() || _shutdown_requested.load() ||
+            _negotiation_in_progress.load(std::memory_order_acquire)) {
+            ESP_LOGE(TAG, "Refusing to restore VOUT: fault, shutdown, stopped, or active negotiation!");
             return false;
         }
         _power_off_latched.store(false);
@@ -511,7 +530,8 @@ bool RotoPDController::restorePower()
 bool RotoPDController::setOutput(const bool enable)
 {
     if (enable) {
-        if (isEnergizationBlocked(/*include_isolation_pending=*/false) || _negotiation_in_progress.load()) {
+        if (isEnergizationBlocked(/*include_isolation_pending=*/false) ||
+            _negotiation_in_progress.load(std::memory_order_acquire)) {
             ESP_LOGE(TAG, "Refusing to enable VOUT: fault, power-off latch, shutdown, stopped, or active negotiation!");
             return false;
         }
@@ -536,10 +556,11 @@ bool RotoPDController::setOutput(const bool enable)
                  static_cast<unsigned long>(v_req),
                  static_cast<unsigned long>(ROTOPD_MIN_VOLTAGE_MV),
                  static_cast<unsigned long>(ROTOPD_MAX_VOLTAGE_MV));
-        // Serialize the final fault/shutdown check and ON write under _output_state_mutex
+        // Serialize the final fault/shutdown/negotiation check and ON write under _output_state_mutex
         {
             std::lock_guard<std::mutex> lock(_output_state_mutex);
-            if (isEnergizationBlocked(/*include_isolation_pending=*/true) || _negotiation_in_progress.load()) {
+            if (isEnergizationBlocked(/*include_isolation_pending=*/true) ||
+                _negotiation_in_progress.load(std::memory_order_acquire)) {
                 ESP_LOGE(TAG, "Aborting VOUT enable: fault, power-off latch, shutdown, or negotiation active before ON write!");
                 return false;
             }
@@ -559,7 +580,8 @@ bool RotoPDController::setOutput(const bool enable)
             if (_fault_active.load()) {
                 break;
             }
-            if (_power_off_latched.load() || !_running.load() || _shutdown_requested.load()) {
+            if (_power_off_latched.load() || !_running.load() || _shutdown_requested.load() ||
+                _negotiation_in_progress.load(std::memory_order_acquire)) {
                 aborted_by_control = true;
                 break;
             }
@@ -958,6 +980,20 @@ void RotoPDController::safetyTaskLoop()
     uint32_t consecutive_keepalive_fails = 0;
     bool keepalive_armed = false;
 
+    enum class KeepAliveMode : uint8_t { None, Avs, Pps };
+    const auto evalKeepAliveMode = [&]() noexcept -> KeepAliveMode {
+        if (_fault_active.load() || _negotiation_in_progress.load(std::memory_order_acquire)) {
+            return KeepAliveMode::None;
+        }
+        if (_avs_active.load()) {
+            return KeepAliveMode::Avs;
+        }
+        if (_pd.isPPSActive()) {
+            return KeepAliveMode::Pps;
+        }
+        return KeepAliveMode::None;
+    };
+
     while (_running.load(std::memory_order_acquire)) {
         // 1. Drain active-HIGH PD_INT BEFORE sleeping so no pre-boot edge stays latched
         bool i2c_ok = true;
@@ -984,10 +1020,8 @@ void RotoPDController::safetyTaskLoop()
             }
         } else {
             // 2. Compute exact sleep duration; reset timer and failure counter cleanly on inactive -> active edge
-            const bool allow_ka = !_fault_active.load() && !_negotiation_in_progress.load();
-            const bool avs      = allow_ka && _avs_active.load();
-            const bool pps      = allow_ka && !avs && _pd.isPPSActive();
-            const bool active_now = (avs || pps);
+            const KeepAliveMode mode_before = evalKeepAliveMode();
+            const bool active_now = (mode_before != KeepAliveMode::None);
             if (!active_now) {
                 consecutive_keepalive_fails = 0;
             } else if (!keepalive_armed) {
@@ -998,7 +1032,8 @@ void RotoPDController::safetyTaskLoop()
 
             TickType_t wait_ticks = portMAX_DELAY;
             if (keepalive_armed) {
-                const TickType_t interval = pdMS_TO_TICKS(avs ? _config.keepalive_ms : kPpsKeepaliveMs);
+                const TickType_t interval = pdMS_TO_TICKS(
+                    (mode_before == KeepAliveMode::Avs) ? _config.keepalive_ms : kPpsKeepaliveMs);
                 const TickType_t elapsed  = xTaskGetTickCount() - last_keepalive_tick;
                 wait_ticks = (elapsed >= interval) ? 0 : (interval - elapsed);
             }
@@ -1019,10 +1054,8 @@ void RotoPDController::safetyTaskLoop()
         }
 
         // 4. Arm keep-alive timer cleanly without firing early on ScheduleChanged
-        const bool allow_ka_after = !_fault_active.load() && !_negotiation_in_progress.load();
-        const bool avs_after      = allow_ka_after && _avs_active.load();
-        const bool pps_after      = allow_ka_after && !avs_after && _pd.isPPSActive();
-        if (!(avs_after || pps_after)) {
+        const KeepAliveMode mode_after = evalKeepAliveMode();
+        if (mode_after == KeepAliveMode::None) {
             keepalive_armed = false;
             consecutive_keepalive_fails = 0;
             continue;
@@ -1035,6 +1068,7 @@ void RotoPDController::safetyTaskLoop()
         }
 
         // 5. Transmit keep-alive once the interval elapses
+        const bool avs_after = (mode_after == KeepAliveMode::Avs);
         const TickType_t now = xTaskGetTickCount();
         const TickType_t interval = pdMS_TO_TICKS(avs_after ? _config.keepalive_ms : kPpsKeepaliveMs);
         if ((now - last_keepalive_tick) >= interval) {
@@ -1101,7 +1135,7 @@ void RotoPDController::appTaskLoop()
     // Phase 2: Voltage Negotiation (Target 24V, Min 9V)
     bool negotiated = false;
     if (caps_ready && _pd.getNumPDO() > 0 && !_fault_active.load() && !_shutdown_requested.load()) {
-        _negotiation_in_progress.store(true);
+        setNegotiationInProgress(true);
         negotiated = _negotiator.negotiate(
             _avs_active,
             _negotiation_ready,
@@ -1109,7 +1143,7 @@ void RotoPDController::appTaskLoop()
             !_output_enabled.load(),
             true,
             &_shutdown_requested);
-        _negotiation_in_progress.store(false);
+        setNegotiationInProgress(false);
         notifySafetyScheduleChanged();
     }
 
@@ -1207,7 +1241,7 @@ void RotoPDController::appTaskLoop()
                              static_cast<unsigned long>(best->target_current_ma),
                              best->entry.index);
                     // Keep VOUT ON during valid in-envelope [9V, 24V] transitions per policy
-                    _negotiation_in_progress.store(true);
+                    setNegotiationInProgress(true);
                     const bool ok = _negotiator.negotiate(
                         _avs_active,
                         _negotiation_ready,
@@ -1216,7 +1250,7 @@ void RotoPDController::appTaskLoop()
                         true,
                         &_shutdown_requested
                     );
-                    _negotiation_in_progress.store(false);
+                    setNegotiationInProgress(false);
                     notifySafetyScheduleChanged();
 
                     if (ok && !isEnergizationBlocked()) {
@@ -1249,7 +1283,7 @@ void RotoPDController::appTaskLoop()
                 ESP_LOGI(TAG, "Retrying initial USB-PD negotiation (attempt %lu/%lu)...",
                          static_cast<unsigned long>(boot_nego_retries),
                          static_cast<unsigned long>(kMaxBootNegoRetries));
-                _negotiation_in_progress.store(true);
+                setNegotiationInProgress(true);
                 const bool ok = _negotiator.negotiate(
                     _avs_active,
                     _negotiation_ready,
@@ -1258,7 +1292,7 @@ void RotoPDController::appTaskLoop()
                     true,
                     &_shutdown_requested
                 );
-                _negotiation_in_progress.store(false);
+                setNegotiationInProgress(false);
                 notifySafetyScheduleChanged();
                 if (ok && !isEnergizationBlocked()) {
                     boot_nego_retries = 0;

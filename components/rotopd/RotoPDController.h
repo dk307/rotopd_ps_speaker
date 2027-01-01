@@ -135,8 +135,10 @@ public:
     [[nodiscard]] const RotoPDConfig &getConfig() const noexcept { return _config; }
 
 private:
-    static constexpr EventBits_t kSafetyExitedBit = (1u << 0);
-    static constexpr EventBits_t kAppExitedBit    = (1u << 1);
+    static constexpr EventBits_t kSafetyExitedBit    = (1u << 0);
+    static constexpr EventBits_t kAppExitedBit       = (1u << 1);
+    static constexpr EventBits_t kNegotiationIdleBit = (1u << 2);
+    static constexpr EventBits_t kRestoreAbortBit    = (1u << 3);
 
     RotoPDConfig _config;
     TwoWire &_wire;
@@ -191,6 +193,7 @@ private:
     }
     [[nodiscard]] bool tryEnableWithRetry();
     void latchFaultAndIsolate();
+    void setNegotiationInProgress(bool active) noexcept;
     void invokeTelemetryCallback() const;
     void notifySafetyScheduleChanged() noexcept;
     esp_err_t configureIntGpioPin();
