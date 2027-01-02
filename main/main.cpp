@@ -30,8 +30,8 @@ extern "C" void app_main(void)
 
     // 2. Bus hardware initialization: Initialize shared TwoWire I2C bus
     // This bus is shared between RotoPD (0x52) and future peripherals (e.g. screen at 0x3C)
-    ESP_LOGI(TAG, "Initializing shared TwoWire I2C bus (SDA=GPIO%d, SCL=GPIO%d @ %d Hz)...",
-             ROTOPD_I2C_SDA_GPIO, ROTOPD_I2C_SCL_GPIO, ROTOPD_I2C_FREQ_HZ);
+    ESP_LOGI(TAG, "Initializing shared TwoWire I2C bus (SDA=GPIO%d, SCL=GPIO%d @ %lu Hz)...",
+             ROTOPD_I2C_SDA_GPIO, ROTOPD_I2C_SCL_GPIO, static_cast<unsigned long>(ROTOPD_I2C_FREQ_HZ));
     if (!Wire.begin(ROTOPD_I2C_SDA_GPIO, ROTOPD_I2C_SCL_GPIO, ROTOPD_I2C_FREQ_HZ)) {
         ESP_LOGE(TAG, "Failed to initialize shared TwoWire I2C bus!");
         ensure_status_led();

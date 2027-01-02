@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <array>
+#include <atomic>
 #include <span>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -38,7 +39,7 @@ public:
     // Direct thread-safe access to I2C bus lock for multi-command atomic sequences
     void lockBus();
     void unlockBus();
-    [[nodiscard]] bool isInitialized() const noexcept { return _initialized; }
+    [[nodiscard]] bool isInitialized() const noexcept { return _initialized.load(std::memory_order_acquire); }
 
     // Non-destructive I2C diagnostics (no bus reset)
     [[nodiscard]] bool probe(uint8_t address, int timeout_ms = 50);
@@ -78,7 +79,7 @@ private:
     int _sda_pin;
     int _scl_pin;
     uint32_t _frequency;
-    bool _initialized = false;
+    std::atomic<bool> _initialized{false};
 };
 
 extern TwoWire Wire;

@@ -348,7 +348,6 @@ static void test_negotiator_fallback_when_top_candidate_rejected(void) {
 // =============================================================================
 static void test_controller_boot_lockout_isr_and_fault_isolation(void) {
     auto &mock = Ap33772sMock::instance();
-    mock.loadStandardCharger();
     mock.setVoltageMv(24'000);
     mock.setVreqMv(24'000);
     mock.setCurrentMa(1'000);
@@ -384,6 +383,7 @@ static void test_controller_boot_lockout_isr_and_fault_isolation(void) {
     TEST_ASSERT_EQUAL_INT(GPIO_PULLDOWN_ENABLE, mock.lastGpioConfig().pull_down_en);
 
     // 3. Deliver NEWPDO via real GPIO ISR -> controller negotiates 24V
+    mock.loadStandardCharger();
     mock.raiseInterrupt(std::to_underlying(Ap33772Mask::NewPdo));
     for (int i = 0; i < 40 && !ctrl.isOutputEnabled(); ++i) {
         vTaskDelay(pdMS_TO_TICKS(25));
@@ -560,6 +560,7 @@ static void test_wire_arduino_api_probe_and_scan(void) {
     TEST_ASSERT_EQUAL_UINT8(0, w.endTransmission());
     TEST_ASSERT_EQUAL_UINT8(45, mock.getReg8(CMD_VSELMIN));
 
+    TEST_ASSERT_EQUAL_UINT8(0, w.requestFrom(AP33772S_ADDRESS, 0));
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(TwoWire::kBufferSize),
                             w.requestFrom(AP33772S_ADDRESS, TwoWire::kBufferSize + 8));
 
@@ -999,6 +1000,13 @@ static void test_uart_protocol_framer_and_validation(void) {
     TEST_ASSERT_TRUE(res->command.has_value());
     TEST_ASSERT_EQUAL(UartCommandType::TelReq, res->command->type);
 
+    // Embedded CR, double CR, or CR-only lines must be discarded cleanly
+    feedFrame(framer, "$TEL_\rREQ*30\n$TEL_REQ*3\r0\n$TEL_REQ*30\r\r\n$TEL_REQ*30\r", res);
+    TEST_ASSERT_FALSE(res.has_value());
+    feedFrame(framer, "$TEL_REQ*30\n", res);
+    TEST_ASSERT_TRUE(res.has_value() && res->command.has_value());
+    TEST_ASSERT_EQUAL(UartCommandType::TelReq, res->command->type);
+
     // Missing '*XX' trailer -> discarded silently
     feedFrame(framer, "$TEL_REQ\n$TEL_REQ*3\n$TEL_REQ*3g\n", res);
     TEST_ASSERT_FALSE(res.has_value());
@@ -1278,6 +1286,107 @@ static void test_status_led_policy_mapping(void) {
     }
 }
 
+static void test_negotiator_config_clamping_and_newpdo_refresh(void) {
+    auto &mock = Ap33772sMock::instance();
+    AP33772S pd(mockWire());
+
+    // Inverted bounds clamp consistently (min <= target <= max within [9V, 24V])
+    NegotiationConfig inverted{};
+    inverted.min_voltage_mv = 20'000;
+    inverted.max_voltage_mv = 12'000;
+    inverted.target_voltage_mv = 24'000;
+    inverted.max_power_w = 100'000; // Large power ceiling must not truncate modulo 2^32
+    PowerNegotiator nego(pd, inverted);
+    TEST_ASSERT_EQUAL_UINT32(20'000, nego.getConfig().min_voltage_mv);
+    TEST_ASSERT_EQUAL_UINT32(20'000, nego.getConfig().max_voltage_mv);
+    TEST_ASSERT_EQUAL_UINT32(20'000, nego.getConfig().target_voltage_mv);
+    TEST_ASSERT_EQUAL_UINT32(5'000, nego.calculateSafeCurrent(20'000, 5'000));
+
+    // Mid-negotiation NEWPDO during rejected candidate refreshes PDO table instead of using stale indices
+    nego.setConfig(NegotiationConfig{});
+    mock.clearPdos();
+    mock.setPdoRaw(2, makePdo(true, false, 8, 0, 150)); // 15V @ 3A Fixed
+    mock.setPdoRaw(3, makePdo(true, false, 8, 0, 200)); // 20V @ 3A Fixed
+    TEST_ASSERT_TRUE(pd.readSourceCapabilities());
+
+    std::atomic<bool> avs{false}, ready{false}, fault{false};
+    int req_num = 0;
+    mock.setWriteCallback([&mock, &req_num](uint8_t reg, std::span<const uint8_t>) {
+        if (reg != CMD_PD_REQMSG) return;
+        ++req_num;
+        if (req_num == 1) {
+            // Reject stale PDO #3 and simulate charger re-advertising PDO #2 as 12V @ 3A
+            mock.setMsgResult(2);
+            mock.clearPdos();
+            mock.setPdoRaw(2, makePdo(true, false, 8, 0, 120)); // 12V @ 3A Fixed
+            xTaskNotify(xTaskGetCurrentTaskHandle(), std::to_underlying(RotoEvent::NewPdo), eSetBits);
+        } else {
+            mock.setMsgResult(1);
+            mock.setVreqMv(12'000);
+            mock.setIreqMa(3'000);
+            mock.setVoltageMv(12'000);
+            xTaskNotify(xTaskGetCurrentTaskHandle(), std::to_underlying(RotoEvent::Ready), eSetBits);
+        }
+    });
+
+    TEST_ASSERT_TRUE(nego.negotiate(avs, ready, fault, false, true));
+    TEST_ASSERT_EQUAL_INT(2, req_num);
+    TEST_ASSERT_EQUAL_UINT32(12'000, nego.getActiveContract().voltage_mv);
+}
+
+static void test_controller_begin_guards_and_ramp_power_off(void) {
+    auto &mock = Ap33772sMock::instance();
+
+    // Invalid int_gpio rejected before creating tasks
+    {
+        RotoPDConfig bad_cfg{};
+        bad_cfg.int_gpio = GPIO_NUM_NC;
+        RotoPDController ctrl(mockWire(), bad_cfg);
+        TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ctrl.begin());
+    }
+
+    // Double begin() is idempotent and does not spawn duplicate tasks
+    RotoPDConfig cfg{};
+    cfg.safety_core_id = tskNO_AFFINITY;
+    cfg.app_core_id = tskNO_AFFINITY;
+    cfg.telemetry_ms = 200;
+    cfg.epr_wave2_wait_ms = 0;
+    RotoPDController &ctrl = createTestController(mockWire(), cfg);
+    TEST_ASSERT_EQUAL(ESP_OK, ctrl.begin());
+    TEST_ASSERT_EQUAL(ESP_OK, ctrl.begin());
+
+    // Host latchPowerOff() arriving during setOutput(true) ramp poll must NOT latch a permanent hardware fault
+    mock.setVreqMv(24'000);
+    mock.setVoltageMv(0); // Ramping from 0V while VOUT is being enabled
+    struct LatchHelper {
+        RotoPDController *ctrl;
+        std::atomic<bool> done{false};
+        static void run(void *arg) {
+            auto *self = static_cast<LatchHelper *>(arg);
+            vTaskDelay(pdMS_TO_TICKS(30));
+            (void)self->ctrl->latchPowerOff();
+            self->done.store(true, std::memory_order_release);
+            vTaskDelete(nullptr);
+        }
+    } helper{ &ctrl };
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(LatchHelper::run, "latch_helper", 2'048, &helper, 5, nullptr));
+    TEST_ASSERT_FALSE(ctrl.setOutput(true));
+    for (int i = 0; i < 40 && !helper.done.load(std::memory_order_acquire); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    TEST_ASSERT_TRUE(helper.done.load(std::memory_order_acquire));
+    TEST_ASSERT_FALSE(ctrl.hasFault());
+    TEST_ASSERT_TRUE(ctrl.isPowerOffLatched());
+    TEST_ASSERT_FALSE(ctrl.isOutputEnabled());
+
+    // Subsequent PWR_CYCLE restore succeeds because no hardware fault was latched
+    mock.setVoltageMv(24'000);
+    TEST_ASSERT_TRUE(ctrl.restorePower());
+    TEST_ASSERT_TRUE(ctrl.isOutputEnabled());
+
+    ctrl.stop();
+}
+
 extern "C" void app_main(void) {
     UNITY_BEGIN();
 
@@ -1313,6 +1422,8 @@ extern "C" void app_main(void) {
     RUN_TEST(test_controller_power_off_latch_blocks_reenable);
     RUN_TEST(test_controller_cold_boot_waits_for_epr_wave2);
     RUN_TEST(test_status_led_policy_mapping);
+    RUN_TEST(test_negotiator_config_clamping_and_newpdo_refresh);
+    RUN_TEST(test_controller_begin_guards_and_ramp_power_off);
 
     const int failures = UNITY_END();
     exit(failures == 0 ? 0 : 1);

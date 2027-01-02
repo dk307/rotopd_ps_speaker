@@ -219,6 +219,7 @@ std::optional<UartFrameResult> UartLineFramer::feedByte(const uint8_t byte) noex
     if (ch == '$') {
         // Start (or restart) frame capture on '$' so truncated frames recover immediately
         _in_frame = true;
+        _saw_cr = false;
         _len = 0;
         return std::nullopt;
     }
@@ -228,7 +229,12 @@ std::optional<UartFrameResult> UartLineFramer::feedByte(const uint8_t byte) noex
     }
 
     if (ch == '\r') {
-        return std::nullopt; // Tolerate CRLF-terminated frames
+        if (_saw_cr) {
+            reset();
+            return std::nullopt;
+        }
+        _saw_cr = true; // Tolerate a single '\r' immediately preceding '\n' (CRLF)
+        return std::nullopt;
     }
 
     if (ch == '\n') {
@@ -263,6 +269,12 @@ std::optional<UartFrameResult> UartLineFramer::feedByte(const uint8_t byte) noex
 
         const std::string_view payload{ _buf.data(), star_pos };
         return parsePayload(payload);
+    }
+
+    // Any non-'\n' byte after '\r' indicates a corrupted or CR-only line; discard it
+    if (_saw_cr) {
+        reset();
+        return std::nullopt;
     }
 
     // Reserve 2 bytes for leading '$' and trailing '\n' in the 128-byte max wire line

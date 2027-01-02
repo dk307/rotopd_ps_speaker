@@ -76,6 +76,7 @@ private:
         Idle,
         Armed,
         HoldingOff,
+        IsolationPending,
         Executed,
     };
 
@@ -86,6 +87,7 @@ private:
     UartControlCallbacks _callbacks;
 
     UartProtocol::UartLineFramer _framer{};
+    mutable std::mutex _lifecycle_mutex;
     mutable std::mutex _queue_mutex;
     QueueHandle_t _uart_queue = nullptr;
     StaticEventGroup_t _exit_event_group_buf{};
@@ -97,6 +99,7 @@ private:
     uint32_t _power_cycle_off_s = 0;
 
     std::atomic<bool> _running{false};
+    std::atomic<bool> _task_created{false};
     std::atomic<bool> _uart_active{false};
     std::atomic<bool> _pins_isolated{false};
     std::atomic<bool> _shutdown_requested{false};

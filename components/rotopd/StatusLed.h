@@ -54,9 +54,10 @@ private:
     mutable std::mutex _mutex;
     led_indicator_handle_t _handle = nullptr;
     std::atomic<StatusLedState> _state{StatusLedState::Off};
+    bool _state_known = true;
 
-    static constexpr int kBlinkDoubleBlink = 0;
-    static constexpr int kBlinkFastBlink   = 1;
+    static constexpr int kBlinkFastBlink   = 0;
+    static constexpr int kBlinkDoubleBlink = 1;
 
     [[nodiscard]] static int patternForState(StatusLedState state) noexcept;
 };

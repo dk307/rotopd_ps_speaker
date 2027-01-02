@@ -30,11 +30,11 @@ constexpr std::array<blink_step_t, 3> kFastBlinkSteps = {{
     {LED_BLINK_LOOP, 0,             0},
 }};
 
-// Priority order matches blink type indices (higher index = higher priority in led_indicator)
+// Priority order matches blink type indices (lower index = higher priority in led_indicator)
 // InitError (solid ON) is driven directly via led_indicator_set_on_off(_handle, true).
 std::array<const blink_step_t *, 2> kBlinkLists = {{
-    kDoubleBlinkSteps.data(), // 0: Lockout
-    kFastBlinkSteps.data(),   // 1: Fault
+    kFastBlinkSteps.data(),   // 0: Fault (highest priority)
+    kDoubleBlinkSteps.data(), // 1: Lockout
 }};
 
 } // namespace
@@ -91,6 +91,7 @@ esp_err_t StatusLed::begin()
         return off_err;
     }
     _state.store(StatusLedState::Off, std::memory_order_release);
+    _state_known = true;
 
     ESP_LOGI(TAG, "Status LED initialized on GPIO%d (active-%s, default OFF).",
              static_cast<int>(_config.gpio_num),
@@ -109,6 +110,7 @@ void StatusLed::stop()
     (void)led_indicator_delete(_handle);
     _handle = nullptr;
     _state.store(StatusLedState::Off, std::memory_order_release);
+    _state_known = true;
 }
 
 void StatusLed::setState(const StatusLedState state) noexcept
@@ -119,13 +121,17 @@ void StatusLed::setState(const StatusLedState state) noexcept
     }
 
     const StatusLedState prev = _state.load(std::memory_order_acquire);
-    if (prev == state) {
+    if (_state_known && prev == state) {
         return;
     }
 
     const int prev_pattern = patternForState(prev);
+    bool prev_stopped = true;
     if (prev_pattern >= 0) {
-        (void)led_indicator_stop(_handle, prev_pattern);
+        prev_stopped = (led_indicator_stop(_handle, prev_pattern) == ESP_OK);
+        if (!prev_stopped) {
+            ESP_LOGW(TAG, "Failed to stop previous LED pattern %d; state will be re-verified.", prev_pattern);
+        }
     }
 
     const int next_pattern = patternForState(state);
@@ -135,7 +141,11 @@ void StatusLed::setState(const StatusLedState state) noexcept
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "LED transition to %u failed: %s",
                  static_cast<unsigned>(state), esp_err_to_name(err));
+        if (prev_pattern >= 0) {
+            _state_known = false;
+        }
         return;
     }
     _state.store(state, std::memory_order_release);
+    _state_known = prev_stopped;
 }

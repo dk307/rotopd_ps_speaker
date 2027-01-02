@@ -135,8 +135,11 @@ public:
     [[nodiscard]] const RotoPDConfig &getConfig() const noexcept { return _config; }
 
 private:
-    static constexpr EventBits_t kSafetyExitedBit = (1u << 0);
-    static constexpr EventBits_t kAppExitedBit    = (1u << 1);
+    static constexpr EventBits_t kSafetyExitedBit    = (1u << 0);
+    static constexpr EventBits_t kAppExitedBit       = (1u << 1);
+    static constexpr EventBits_t kNegotiationIdleBit = (1u << 2);
+    static constexpr EventBits_t kRestoreAbortBit    = (1u << 3);
+    static constexpr EventBits_t kStartupReadyBit    = (1u << 4);
 
     RotoPDConfig _config;
     TwoWire &_wire;
@@ -161,6 +164,7 @@ private:
     std::atomic<bool> _avs_active{false};
     std::atomic<bool> _output_enabled{false};
 
+    mutable std::mutex _lifecycle_mutex;
     mutable std::mutex _output_state_mutex;
     mutable std::mutex _telemetry_mutex;
     uint32_t _vbus_mv = 0;
@@ -180,6 +184,7 @@ private:
 
     [[nodiscard]] bool serviceStatusRegister();
     [[nodiscard]] bool hasEprPdo() const noexcept;
+    [[nodiscard]] std::optional<uint32_t> waitAbortableEvents(uint32_t clear_on_exit_mask, TickType_t timeout_ticks) const noexcept;
     [[nodiscard]] bool waitForEprWave2IfNeeded();
     [[nodiscard]] bool isolateOutput();
     [[nodiscard]] bool isEnergizationBlocked(bool include_isolation_pending = false) const noexcept {
@@ -190,8 +195,12 @@ private:
                _shutdown_requested.load();
     }
     [[nodiscard]] bool tryEnableWithRetry();
+    void resetSessionState() noexcept;
+    void stopLocked();
     void latchFaultAndIsolate();
+    void setNegotiationInProgress(bool active) noexcept;
     void invokeTelemetryCallback() const;
     void notifySafetyScheduleChanged() noexcept;
+    esp_err_t configureIntGpioPin();
     esp_err_t initGpioInterrupt();
 };
